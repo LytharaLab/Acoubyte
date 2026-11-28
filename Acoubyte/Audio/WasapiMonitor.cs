@@ -6,7 +6,7 @@ using NAudio.Wave;
 namespace Acoubyte.Audio;
 
 [SupportedOSPlatform("windows")]
-internal sealed class WasapiOutputMonitor : IAsyncDisposable
+internal sealed class WasapiMonitor : IAsyncDisposable
 {
     private readonly Channel<(ReadOnlyMemory<float> Wave, CancellationToken Cancellation)> queue =
         Channel.CreateBounded<(ReadOnlyMemory<float>, CancellationToken)>(new BoundedChannelOptions(2)
@@ -18,13 +18,14 @@ internal sealed class WasapiOutputMonitor : IAsyncDisposable
     private readonly CancellationTokenSource stop = new();
     private readonly MMDevice device;
     private readonly WasapiOut render;
-    private readonly WasapiDuplex.RenderProvider provider;
-    private readonly Task worker;
-    private readonly Action<WasapiOutputMonitor, Exception> report;
+    private readonly WasapiDuplex.RenderProvider? output;
+    private readonly CaptureProvider? input;
+    private readonly Task? worker;
+    private readonly Action<WasapiMonitor, Exception> report;
     private int disposed;
     private Exception? failure;
 
-    public WasapiOutputMonitor(WasapiDuplex.Endpoint endpoint, Action<WasapiOutputMonitor, Exception> report)
+    public WasapiMonitor(WasapiDuplex.Endpoint endpoint, int? captureRate, Action<WasapiMonitor, Exception> report)
     {
         this.report = report;
         using var enumerator = new MMDeviceEnumerator();
@@ -32,14 +33,19 @@ internal sealed class WasapiOutputMonitor : IAsyncDisposable
         try
         {
             using AudioClient client = device.AudioClient;
-            provider = new WasapiDuplex.RenderProvider(new PcmFormat(client.MixFormat));
+            var format = new PcmFormat(client.MixFormat);
+            if (captureRate is { } rate)
+                input = new CaptureProvider(rate, format);
+            else
+                output = new WasapiDuplex.RenderProvider(format);
             render = new WasapiOut(device, AudioClientShareMode.Shared, true, WasapiDuplex.PlaybackBuffer);
             try
             {
                 render.PlaybackStopped += Stopped;
-                render.Init(provider);
+                render.Init((IWaveProvider?)input ?? output!);
                 render.Play();
-                worker = Task.Run(PlayAsync);
+                if (output is not null)
+                    worker = Task.Run(PlayAsync);
             }
             catch
             {
@@ -61,6 +67,20 @@ internal sealed class WasapiOutputMonitor : IAsyncDisposable
     public void Enqueue(ReadOnlyMemory<float> waveform, CancellationToken cancellationToken) =>
         queue.Writer.TryWrite((waveform, cancellationToken));
 
+    public void PushCapture(float[] samples)
+    {
+        if (Volatile.Read(ref disposed) != 0 || Failure is not null)
+            return;
+        try
+        {
+            input?.Push(samples);
+        }
+        catch (Exception exception)
+        {
+            Fail(exception);
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0)
@@ -68,7 +88,8 @@ internal sealed class WasapiOutputMonitor : IAsyncDisposable
         render.PlaybackStopped -= Stopped;
         await stop.CancelAsync().ConfigureAwait(false);
         queue.Writer.TryComplete();
-        await worker.ConfigureAwait(false);
+        if (worker is not null)
+            await worker.ConfigureAwait(false);
         stop.Dispose();
         await Task.Run(() =>
         {
@@ -96,7 +117,7 @@ internal sealed class WasapiOutputMonitor : IAsyncDisposable
                 try
                 {
                     linked.Token.ThrowIfCancellationRequested();
-                    await provider.PlayAsync(wave, linked.Token).ConfigureAwait(false);
+                    await output!.PlayAsync(wave, linked.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested && !stop.IsCancellationRequested)
                 {
@@ -117,7 +138,41 @@ internal sealed class WasapiOutputMonitor : IAsyncDisposable
         if (Volatile.Read(ref disposed) != 0 || Interlocked.CompareExchange(ref failure, exception, null) is not null)
             return;
         queue.Writer.TryComplete();
-        provider.Fail(exception);
+        output?.Fail(exception);
         report(this, exception);
+    }
+
+    internal sealed class CaptureProvider(int captureRate, PcmFormat format) : IWaveProvider
+    {
+        private readonly BandlimitedResampler? resampler = captureRate != format.Format.SampleRate
+            ? new BandlimitedResampler(captureRate, format.Format.SampleRate) : null;
+        private readonly BufferedWaveProvider buffer = new(format.Format)
+        {
+            BufferDuration = TimeSpan.FromMilliseconds(250),
+            DiscardOnBufferOverflow = true,
+            ReadFully = false,
+        };
+        private byte[] pcm = [];
+
+        public WaveFormat WaveFormat => format.Format;
+
+        public void Push(float[] captured)
+        {
+            float[] samples = resampler?.Push(captured) ?? captured;
+            int count = samples.Length * WaveFormat.BlockAlign;
+            if (count == 0)
+                return;
+            if (pcm.Length < count)
+                pcm = new byte[count];
+            format.WriteMono(pcm.AsSpan(0, count), samples);
+            buffer.AddSamples(pcm, 0, count);
+        }
+
+        public int Read(byte[] destination, int offset, int count)
+        {
+            int read = buffer.Read(destination, offset, count);
+            format.Silence(destination.AsSpan(offset + read, count - read));
+            return count;
+        }
     }
 }

@@ -61,22 +61,22 @@ public sealed class SignedSessionTests
             const string Sample = "保存在本机的对话 🌊";
             MessageStore.TextMessage sent = await storeA.FromTextAsync(Sample);
             await a.QueueAsync(sent, firstA.Id);
-            await Until(() => archiveA.Messages(firstA.Id).Any(message => message.Delivery == "已送达"), a, b);
+            await Until(() => archiveA.FindMessage(firstA.Id, sent.Id)?.Delivery == "已送达", a, b);
             var restartedA = new ConversationArchive(Path.Combine(folder.FullName, "A"));
             string path = Assert.IsType<MessageStore.TextMessage>(
-                restartedA.Read(firstA.Id, Assert.Single(restartedA.Messages(firstA.Id)))).Path;
+                restartedA.Read(Assert.Single(restartedA.Messages(firstA.Id).Items))).Path;
             Assert.Equal(Sample, await File.ReadAllTextAsync(path));
-            Assert.Equal(Sample, archiveB.Read(firstB.Id, Assert.Single(archiveB.Messages(firstB.Id)))!.Preview);
+            Assert.Equal(Sample, archiveB.Read(Assert.Single(archiveB.Messages(firstB.Id).Items))!.Preview);
 
             Assert.Throws<InvalidOperationException>(() => restartedA.Verify(firstA.Id, accountA.Fingerprint));
             restartedA.Verify(firstA.Id, accountB.Fingerprint.ToLowerInvariant());
             restartedA.Clear(firstA.Id);
             restartedA.Update(firstA.Id, sent.Id, "已送达");
-            Assert.Empty(restartedA.Messages(firstA.Id));
+            Assert.Empty(restartedA.Messages(firstA.Id).Items);
             Assert.False(File.Exists(path));
             Assert.Equal(firstA.Peer, restartedA.Find(firstA.Id).Peer);
             Assert.Contains(accountB.Fingerprint, archiveA.Verified());
-            Assert.Single(archiveB.Messages(firstB.Id));
+            Assert.Single(archiveB.Messages(firstB.Id).Items);
 
             await a.CloseAsync();
             await Until(() => !a.Status.Busy && !b.Status.Busy, a, b);
@@ -86,10 +86,10 @@ public sealed class SignedSessionTests
             Assert.NotEqual(firstA.Id, secondA.Id);
             Assert.NotEqual(firstA.Peer.Signature, secondA.Peer.Signature);
             Assert.Equal(firstA.Peer.Fingerprint, secondA.Peer.Fingerprint);
-            Assert.Equal(2, restartedA.List().Count());
+            Assert.Equal(2, restartedA.List().Items.Count);
             var stale = await storeA.FromTextAsync("属于历史会话的草稿");
             await Assert.ThrowsAsync<InvalidOperationException>(() => a.QueueAsync(stale, firstA.Id));
-            Assert.Empty(restartedA.Messages(secondA.Id));
+            Assert.Empty(restartedA.Messages(secondA.Id).Items);
         }
         finally
         {
@@ -127,7 +127,7 @@ public sealed class SignedSessionTests
             await Until(() => a.Status.Error is not null, a, b);
             Assert.Contains(hasSigner ? "指纹与预期不符" : "不支持账号签名", a.Status.Error);
             Assert.False(a.Status.Connected || b.Status.Connected);
-            Assert.Equal(existing, Assert.Single(archive.List()).Id);
+            Assert.Equal(existing, Assert.Single(archive.List().Items).Id);
         }
         finally
         {

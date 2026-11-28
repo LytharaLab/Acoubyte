@@ -17,7 +17,7 @@ public sealed class ProfileStoreTests
             Assert.Equal(Guid.Empty, first.List().Active);
             Assert.False(first.Load(Guid.Empty).MonitorOutput);
             var settings = new ProfileStore.Settings("capture", true, "render", true, true, "monitor",
-                "Acoubyte-test-inbound", "Acoubyte-test-outbound", new string('A', 64));
+                "Acoubyte-test-inbound", "Acoubyte-test-outbound", new string('A', 64), MonitorInput: true);
             var saved = first.Save(null, "线路 B", settings);
             Assert.Throws<ArgumentException>(() => first.Save(null, "线路 b", settings));
 

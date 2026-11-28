@@ -14,7 +14,8 @@ public sealed partial class MainWindow
     private ProfileStore.Summary activeProfile = new(Guid.Empty, "默认");
     private ProfileStore.Settings settings = new();
     private AccountStore.Account? account;
-    private WasapiOutputMonitor? monitor;
+    private WasapiMonitor? outputMonitor;
+    private WasapiMonitor? inputMonitor;
 
     private void LoadStartupSettings()
     {
@@ -32,6 +33,7 @@ public sealed partial class MainWindow
         ExpectedPeer.Text = settings.ExpectedPeer;
         ModeBox.SelectedIndex = settings.RobustMode ? 1 : 0;
         MonitorEnabled.IsChecked = settings.MonitorOutput;
+        InputMonitorEnabled.IsChecked = settings.MonitorInput;
         SelectConfiguredDevices();
         UpdateUi();
     }
@@ -69,6 +71,7 @@ public sealed partial class MainWindow
             OutputId = (OutputDevice.SelectedItem as WasapiDuplex.Endpoint)?.Id ?? settings.OutputId,
             MonitorId = (MonitorDevice.SelectedItem as WasapiDuplex.Endpoint)?.Id ?? settings.MonitorId,
             MonitorOutput = MonitorEnabled.IsChecked == true,
+            MonitorInput = InputMonitorEnabled.IsChecked == true,
             InboundPassword = InboundPassword.Text ?? "",
             OutboundPassword = OutboundPassword.Text ?? "",
             RobustMode = ModeBox.SelectedIndex == 1,
@@ -116,9 +119,11 @@ public sealed partial class MainWindow
         settings = settings with
         {
             MonitorOutput = MonitorEnabled.IsChecked == true,
+            MonitorInput = InputMonitorEnabled.IsChecked == true,
             MonitorId = (MonitorDevice.SelectedItem as WasapiDuplex.Endpoint)?.Id ?? settings.MonitorId,
         };
-        await OperateAsync(ApplyMonitorAsync);
+        await OperateAsync(() => sender == InputMonitorEnabled && settings.MonitorInput && audio is null && HaveDevices
+            ? OpenAudioAsync() : ApplyMonitorAsync());
     }
 
     private async Task ApplyMonitorAsync()
@@ -126,52 +131,80 @@ public sealed partial class MainWindow
         if (audio is not { } device)
             return;
         WasapiDuplex.Endpoint? target = MonitorDevice.SelectedItem as WasapiDuplex.Endpoint;
+        bool playOutput = MonitorEnabled.IsChecked == true;
+        bool playInput = InputMonitorEnabled.IsChecked == true;
         try
         {
             await CloseMonitorAsync(device);
-            if (MonitorEnabled.IsChecked != true || audio != device)
+            if ((!playInput && !playOutput) || audio != device)
                 return;
             if (target is null)
                 throw new InvalidOperationException("请选择可用的监听扬声器。");
-            if (target.Id == (OutputDevice.SelectedItem as WasapiDuplex.Endpoint)?.Id)
-                return;
 
-            var next = await Task.Run(() => new WasapiOutputMonitor(target, (output, exception) =>
-                Dispatcher.UIThread.Post(() => MonitorFault(output, exception))));
-            Exception? failure = next.Failure;
-            if (audio != device || failure is not null)
+            if (playOutput && target.Id != (OutputDevice.SelectedItem as WasapiDuplex.Endpoint)?.Id)
+                outputMonitor = await OpenMonitorAsync(device, target, input: false);
+            if (playInput && audio == device)
             {
-                await next.DisposeAsync();
-                if (failure is not null)
-                    ShowError($"监听扬声器故障。{failure.Message}");
-                return;
+                if (InputDevice.SelectedItem is WasapiDuplex.Endpoint { Loopback: true } source && source.Id == target.Id)
+                    throw new InvalidOperationException("输入回采与监听扬声器是同一个设备，请选择其他监听扬声器。");
+                inputMonitor = await OpenMonitorAsync(device, target, input: true);
             }
-
-            monitor = next;
-            device.SetMonitor(next);
         }
         catch (Exception exception)
         {
-            ShowError($"输出声音监听。{exception.Message}");
+            ShowError($"通道声音播放。{exception.Message}");
         }
+    }
+
+    private async Task<WasapiMonitor?> OpenMonitorAsync(WasapiDuplex device, WasapiDuplex.Endpoint target, bool input)
+    {
+        var next = await Task.Run(() => new WasapiMonitor(target, input ? device.CaptureRate : null, (monitor, exception) =>
+            Dispatcher.UIThread.Post(() => MonitorFault(monitor, exception))));
+        Exception? failure = next.Failure;
+        if (audio != device || failure is not null)
+        {
+            await next.DisposeAsync();
+            if (failure is not null)
+                ShowError($"监听扬声器故障。{failure.Message}");
+            return null;
+        }
+
+        device.SetMonitor(next, input);
+        return next;
     }
 
     private async Task CloseMonitorAsync(WasapiDuplex? owner)
     {
-        owner?.SetMonitor(null);
-        var old = monitor;
-        monitor = null;
+        try
+        {
+            await CloseMonitorAsync(owner, input: true);
+        }
+        finally
+        {
+            await CloseMonitorAsync(owner, input: false);
+        }
+    }
+
+    private async Task CloseMonitorAsync(WasapiDuplex? owner, bool input)
+    {
+        owner?.SetMonitor(null, input);
+        var old = input ? inputMonitor : outputMonitor;
+        if (input)
+            inputMonitor = null;
+        else
+            outputMonitor = null;
         if (old is not null)
             await old.DisposeAsync();
     }
 
-    private async void MonitorFault(WasapiOutputMonitor output, Exception exception)
+    private async void MonitorFault(WasapiMonitor monitor, Exception exception)
     {
-        if (monitor != output)
+        bool input = monitor == inputMonitor;
+        if (!input && monitor != outputMonitor)
             return;
         try
         {
-            await CloseMonitorAsync(audio);
+            await CloseMonitorAsync(audio, input);
             ShowError($"监听扬声器故障。{exception.Message}");
         }
         catch (Exception cleanup)
@@ -187,6 +220,7 @@ public sealed partial class MainWindow
         ProfileButton.IsEnabled = windows && canChange;
         LocalAccountButton.IsEnabled = windows && available;
         MonitorEnabled.IsEnabled = windows && available;
-        MonitorDevice.IsEnabled = windows && available && MonitorEnabled.IsChecked == true;
+        InputMonitorEnabled.IsEnabled = windows && available;
+        MonitorDevice.IsEnabled = windows && available && (MonitorEnabled.IsChecked == true || InputMonitorEnabled.IsChecked == true);
     }
 }

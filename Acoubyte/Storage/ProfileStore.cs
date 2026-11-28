@@ -11,7 +11,7 @@ internal sealed class ProfileStore(string root)
 
     public sealed record Settings(string? InputId = null, bool InputLoopback = false, string? OutputId = null,
         bool RobustMode = false, bool MonitorOutput = false, string? MonitorId = null, string InboundPassword = "",
-        string OutboundPassword = "", string ExpectedPeer = "");
+        string OutboundPassword = "", string ExpectedPeer = "", bool MonitorInput = false);
 
     public sealed record Summary(Guid Id, string Name)
     {

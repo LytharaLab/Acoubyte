@@ -23,7 +23,7 @@ public sealed partial class MainWindow : Window
     private static readonly IBrush Danger = new SolidColorBrush(Color.Parse("#FFAAA7"));
     private static readonly FilePickerFileType PlainText = new("文本文件") { Patterns = ["*.txt", "*.md", "*.csv", "*.log"] };
     private readonly ObservableCollection<ChatEntry> conversation = [];
-    private readonly Dictionary<Guid, ChatEntry> byId = [];
+    private readonly Dictionary<long, ChatEntry> byId = [];
     private readonly MessageStore store = new();
     private readonly DispatcherTimer spectrumTimer = new() { Interval = TimeSpan.FromMilliseconds(60) };
     private readonly CancellationTokenSource lifetime = new();
@@ -57,19 +57,14 @@ public sealed partial class MainWindow : Window
     private async void WindowOpened(object? sender, EventArgs args)
     {
         spectrumTimer.Start();
-        try
+        await OperateAsync(async () =>
         {
+            await Task.Run(archive.Initialize);
             RefreshHistory(null);
             if (OperatingSystem.IsWindows())
                 LoadStartupSettings();
-        }
-        catch (Exception exception)
-        {
-            ShowError(exception.Message);
-            return;
-        }
-
-        await OperateAsync(RefreshDevicesAsync);
+            await RefreshDevicesAsync();
+        });
     }
 
     private void WindowResized(object? sender, SizeChangedEventArgs args)
@@ -313,8 +308,13 @@ public sealed partial class MainWindow : Window
                 throw new IOException("音频连接已经结束，文本未发送。");
             await current.QueueAsync(prepared, destination.Id);
             prepared = null;
-            if (draft is not null && Composer.Text == draft)
-                Composer.Clear();
+            if (draft is not null)
+            {
+                if (ViewingLiveConversation && selectedConversation?.Id == destination.Id && Composer.Text == draft)
+                    Composer.Clear();
+                else if (state.ConversationId == destination.Id && liveDraft == draft)
+                    liveDraft = null;
+            }
         }
         catch (Exception exception)
         {
@@ -381,14 +381,8 @@ public sealed partial class MainWindow : Window
         {
             liveDraft = null;
             Composer.Clear();
-            try
-            {
-                RefreshHistory(state.ConversationId ?? selectedConversation?.Id);
-            }
-            catch (Exception exception)
-            {
-                ShowError(exception.Message);
-            }
+            if (!closing)
+                TryRefreshHistory(state.ConversationId ?? selectedConversation?.Id, resetFilters: state.ConversationId is not null);
         }
 
         if (snapshot.Error is { } failure && failure != lastLinkError)

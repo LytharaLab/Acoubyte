@@ -11,7 +11,7 @@ public sealed class ChatEntry(MessageStore.TextMessage message, string delivery,
     private static readonly IBrush Incoming = new SolidColorBrush(Color.Parse("#1A2A3A"));
     private static readonly IBrush OutgoingEdge = new SolidColorBrush(Color.Parse("#2D5C51"));
     private static readonly IBrush IncomingEdge = new SolidColorBrush(Color.Parse("#374E65"));
-    private readonly string time = timestamp.ToLocalTime().ToString("HH:mm:ss");
+    private readonly string time = timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
     private string delivery = delivery;
 
     public event PropertyChangedEventHandler? PropertyChanged;

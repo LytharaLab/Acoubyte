@@ -6,6 +6,9 @@ internal sealed record Turn(ulong Number, ulong Acknowledgment, Turn.Flags State
 {
     private const int Header = 18;
 
+    // Older peers accept both flags but never emit them together. Use the pair only on turn one.
+    public const Flags CancellationCapability = Flags.Queued | Flags.Drained;
+
     [Flags]
     public enum Flags : byte
     {

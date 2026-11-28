@@ -122,6 +122,8 @@
                         </Grid>
                         <CheckBox x:Name="MonitorEnabled" Content="播放输出通道声音" IsCheckedChanged="MonitorChanged"
                                   ToolTip.Tip="把发送的调制声音同时播放到指定扬声器。" />
+                        <CheckBox x:Name="InputMonitorEnabled" Content="播放输入通道声音" IsCheckedChanged="MonitorChanged"
+                                  ToolTip.Tip="采样时将输入即时播放到监听扬声器。监听麦克风时可用耳机避免回授。" />
                         <ComboBox x:Name="MonitorDevice" HorizontalAlignment="Stretch" SelectionChanged="MonitorChanged"
                                   PlaceholderText="选择监听扬声器" AutomationProperties.Name="监听扬声器" MaxDropDownHeight="310" />
                         <Border Height="1" Background="{StaticResource LineBrush}" Margin="0,3" />
@@ -158,15 +160,22 @@
             </Border>
 
             <Border Grid.Column="1" Classes="card" ClipToBounds="True">
-                <Grid RowDefinitions="Auto,Auto,*,Auto" ColumnDefinitions="144,*">
+                <Grid RowDefinitions="Auto,Auto,*,Auto" ColumnDefinitions="151,*">
                     <Border Grid.RowSpan="4" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,1,0">
-                        <Grid RowDefinitions="Auto,Auto,*" Margin="8,11,8,8" RowSpacing="7">
-                            <TextBlock Text="会话记录" Classes="section" Margin="4,0" />
-                            <Button Grid.Row="1" x:Name="NewConversationButton" Content="新连接" Click="NewConversationClicked"
+                        <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" Margin="8,11,8,8" RowSpacing="6">
+                            <ComboBox x:Name="HistoryMode" SelectedIndex="0" HorizontalAlignment="Stretch"
+                                      SelectionChanged="HistoryFilterChanged" AutomationProperties.Name="会话列表">
+                                <ComboBoxItem Content="会话记录" />
+                                <ComboBoxItem Content="归档列表" />
+                            </ComboBox>
+                            <ComboBox Grid.Row="1" x:Name="AccountFilter" HorizontalAlignment="Stretch"
+                                      PlaceholderText="全部账号" SelectionChanged="HistoryFilterChanged" MaxDropDownHeight="310"
+                                      AutomationProperties.Name="按对端账号筛选会话" />
+                            <Button Grid.Row="2" x:Name="NewConversationButton" Content="新连接" Click="NewConversationClicked"
                                     HorizontalAlignment="Stretch" Classes="small" />
-                            <ListBox Grid.Row="2" x:Name="History" Background="Transparent" BorderThickness="0"
+                            <ListBox Grid.Row="3" x:Name="History" Background="Transparent" BorderThickness="0"
                                      SelectionChanged="HistoryChanged" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                     AutomationProperties.Name="会话记录">
+                                     AutomationProperties.Name="当前页会话">
                                 <ListBox.Styles>
                                     <Style Selector="ListBoxItem">
                                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -182,6 +191,14 @@
                                     </DataTemplate>
                                 </ListBox.ItemTemplate>
                             </ListBox>
+                            <Grid Grid.Row="4" x:Name="HistoryPager" ColumnDefinitions="Auto,*,Auto" IsVisible="False">
+                                <Button x:Name="PreviousHistoryButton" Content="‹" Classes="small" Click="PreviousHistoryClicked"
+                                        AutomationProperties.Name="上一页会话" />
+                                <TextBlock Grid.Column="1" x:Name="HistoryPageNumber" Classes="quiet"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                <Button Grid.Column="2" x:Name="NextHistoryButton" Content="›" Classes="small" Click="NextHistoryClicked"
+                                        AutomationProperties.Name="下一页会话" />
+                            </Grid>
                         </Grid>
                     </Border>
                     <Border Grid.Column="1" BorderThickness="0,0,0,1" BorderBrush="{StaticResource LineBrush}" Padding="12,11">
@@ -195,9 +212,17 @@
                               <TextBlock x:Name="ConversationCaption" Text="尚未选择会话" Classes="quiet" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                                <TextBlock x:Name="QueueLabel" Text="" Classes="quiet" VerticalAlignment="Center" />
                                 <Button x:Name="PeerAccountButton" Content="对端账号" Classes="small" Click="PeerAccountClicked" />
-                                <Button x:Name="ClearButton" Content="清空对话" Classes="small danger" Click="ClearConversationClicked" />
+                                <Button x:Name="ArchiveButton" Content="归档" Classes="small" Click="ArchiveConversationClicked" />
+                                <Button x:Name="ManageConversationButton" Content="管理" Classes="small">
+                                    <Button.Flyout>
+                                        <MenuFlyout>
+                                            <MenuItem x:Name="MergeButton" Header="合并同账号会话" Click="MergeConversationsClicked" />
+                                            <MenuItem x:Name="ClearButton" Header="清空对话" Click="ClearConversationClicked" />
+                                            <MenuItem x:Name="DeleteButton" Header="永久删除会话" Click="DeleteConversationClicked" />
+                                        </MenuFlyout>
+                                    </Button.Flyout>
+                                </Button>
                             </StackPanel>
                         </Grid>
                     </Border>
@@ -208,8 +233,11 @@
                             <Button Grid.Column="1" Content="关闭" Classes="small" Click="DismissError" />
                         </Grid>
                     </Border>
-                    <Grid Grid.Row="2" Grid.Column="1" Background="{StaticResource FieldBrush}" MinHeight="72" Margin="0,1,0,0">
-                        <StackPanel x:Name="EmptyChat" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8" Margin="6">
+                    <Grid Grid.Row="2" Grid.Column="1" RowDefinitions="Auto,*,Auto" Background="{StaticResource FieldBrush}"
+                          MinHeight="72" Margin="0,1,0,0">
+                        <Button x:Name="OlderMessagesButton" Content="加载更早消息" Click="OlderMessagesClicked" IsVisible="False"
+                                Classes="small link" HorizontalAlignment="Center" Margin="0,2,0,0" />
+                        <StackPanel Grid.Row="1" x:Name="EmptyChat" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8" Margin="6">
                             <Border Width="44" Height="40" HorizontalAlignment="Center" CornerRadius="12"
                                     Background="#1A2C3A" BorderBrush="#354C5F" BorderThickness="1">
                                 <PathIcon Width="21" Height="21" Foreground="{StaticResource QuietBrush}"
@@ -217,7 +245,7 @@
                             </Border>
                             <TextBlock x:Name="EmptyText" Text="建立音频连接后即可交换文本" Classes="muted" TextWrapping="Wrap" TextAlignment="Center" />
                         </StackPanel>
-                        <ListBox x:Name="Conversation" Background="Transparent" BorderThickness="0" Margin="12,6"
+                        <ListBox Grid.Row="1" x:Name="Conversation" Background="Transparent" BorderThickness="0" Margin="12,6"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="会话消息">
                             <ListBox.Styles>
                                 <Style Selector="ListBoxItem">
@@ -242,17 +270,36 @@
                                 </DataTemplate>
                             </ListBox.ItemTemplate>
                         </ListBox>
+                        <StackPanel Grid.Row="2" x:Name="NewerMessagesPanel" IsVisible="False" Orientation="Horizontal"
+                                    Spacing="8" HorizontalAlignment="Center" Margin="0,0,0,2">
+                            <Button Content="加载较新消息" Classes="small link" Click="NewerMessagesClicked" />
+                            <Button Content="回到最新" Classes="small link" Click="LatestMessagesClicked" />
+                        </StackPanel>
                     </Grid>
                     <Border Grid.Row="3" Grid.Column="1" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,0,0" Padding="12,9">
-                        <Grid ColumnDefinitions="*,Auto" RowDefinitions="*,Auto" ColumnSpacing="9" RowSpacing="5">
-                            <TextBox Grid.RowSpan="2" x:Name="Composer" AcceptsReturn="True" TextWrapping="Wrap" PlaceholderText="输入文本消息…"
-                                     MinHeight="68" MaxHeight="135" TextChanged="ComposeChanged" KeyDown="ComposeKeyDown"
-                                     AutomationProperties.Name="消息文本" />
-                            <Button Grid.Column="1" x:Name="SendButton" Content="发送" Classes="primary" Click="SendClicked"
-                                    MinWidth="103" HorizontalAlignment="Stretch" />
-                            <Button Grid.Row="1" Grid.Column="1" x:Name="FileButton" Content="发送文本文件" Click="FileClicked" Classes="small"
-                                    MinWidth="103" HorizontalAlignment="Stretch" />
-                        </Grid>
+                        <StackPanel Spacing="7">
+                            <Grid x:Name="SendProgressPanel" IsVisible="False" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                <StackPanel Spacing="4" VerticalAlignment="Center">
+                                    <DockPanel LastChildFill="True">
+                                        <TextBlock DockPanel.Dock="Right" x:Name="QueueLabel" Classes="quiet" Margin="8,0,0,0" />
+                                        <TextBlock x:Name="SendProgressText" Classes="mono quiet" TextTrimming="CharacterEllipsis" />
+                                    </DockPanel>
+                                    <ProgressBar x:Name="SendProgressBar" Height="4" Maximum="100"
+                                                 Foreground="{StaticResource MintBrush}" AutomationProperties.Name="当前消息已确认进度" />
+                                </StackPanel>
+                                <Button Grid.Column="1" x:Name="CancelSendButton" Content="终止发送" Classes="small danger" Click="CancelSendClicked"
+                                        ToolTip.Tip="最后一段发出后会等待对端确认。连接旧版时，可在第一段发出前终止。" />
+                            </Grid>
+                            <Grid ColumnDefinitions="*,Auto" RowDefinitions="*,Auto" ColumnSpacing="9" RowSpacing="5">
+                                <TextBox Grid.RowSpan="2" x:Name="Composer" AcceptsReturn="True" TextWrapping="Wrap" PlaceholderText="输入文本消息…"
+                                         MinHeight="68" MaxHeight="135" TextChanged="ComposeChanged" KeyDown="ComposeKeyDown"
+                                         AutomationProperties.Name="消息文本" />
+                                <Button Grid.Column="1" x:Name="SendButton" Content="发送" Classes="primary" Click="SendClicked"
+                                        MinWidth="103" HorizontalAlignment="Stretch" />
+                                <Button Grid.Row="1" Grid.Column="1" x:Name="FileButton" Content="发送文本文件" Click="FileClicked" Classes="small"
+                                        MinWidth="103" HorizontalAlignment="Stretch" />
+                            </Grid>
+                        </StackPanel>
                     </Border>
                 </Grid>
             </Border>

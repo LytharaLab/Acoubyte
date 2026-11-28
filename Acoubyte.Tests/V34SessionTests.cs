@@ -155,8 +155,8 @@ public sealed class V34SessionTests(ITestOutputHelper output)
         wireB.Connect(wireA);
         using var storeA = new MessageStore();
         using var storeB = new MessageStore();
-        await using var a = new AcousticSession(wireA, storeA, clock, newCaller);
-        await using var b = new AcousticSession(wireB, storeB, clock, newAnswerer, listenerFixedTone);
+        await using var a = new AcousticSession(wireA, storeA, clock, newCaller, supportCancellation: newCaller);
+        await using var b = new AcousticSession(wireB, storeB, clock, newAnswerer, listenerFixedTone, supportCancellation: newAnswerer);
         var received = new TaskCompletionSource<MessageStore.TextMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         var delivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         b.MessageChanged += (message, state) =>

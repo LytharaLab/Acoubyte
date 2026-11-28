@@ -10,6 +10,41 @@ namespace Acoubyte.Tests;
 
 public sealed class SessionTests(ITestOutputHelper output)
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TransferCancellationNegotiatesInBothDirectionsAndKeepsTheLinkOpen(bool callerSends)
+    {
+        var clock = new SimulatedAudio.Clock(8);
+        await using var wireA = new SimulatedAudio(clock);
+        await using var wireB = new SimulatedAudio(clock);
+        wireA.Connect(wireB);
+        wireB.Connect(wireA);
+        using var storeA = new MessageStore();
+        using var storeB = new MessageStore();
+        await using var a = new AcousticSession(wireA, storeA, clock, supportV34: false);
+        await using var b = new AcousticSession(wireB, storeB, clock, supportV34: false);
+        var sender = callerSends ? a : b;
+        var received = Watch(callerSends ? b : a);
+        var sent = Watch(sender);
+        var store = callerSends ? storeA : storeB;
+
+        await b.SetListeningAsync(true, "", 0);
+        await a.DialAsync("", "", 0);
+        await Until(() => a.Status.Connected && b.Status.Connected, a, b);
+        var longMessage = await store.FromTextAsync(new string('a', 8192));
+        var next = await store.FromTextAsync("继续发送");
+        await sender.QueueAsync(longMessage);
+        await sender.QueueAsync(next);
+        await Until(() => sender.Status.SendProgress is { CanCancel: true, ConfirmedBytes: > 0 }, a, b);
+        await sender.CancelSendAsync(longMessage.Id);
+        await Until(() => sender.Status.SendProgress is { State: MessageSendState.Delivered } progress
+            && progress.MessageId == next.Id, a, b);
+        Assert.Contains(sent, message => message.Message.Id == longMessage.Id && message.State == "已终止");
+        Assert.Equal(next.Preview, Assert.Single(received).Message.Preview);
+        Assert.True(a.Status.Connected && b.Status.Connected);
+    }
+
     [Fact]
     public async Task CleanPcmNegotiatesFastestModeAndClosesAfterBothLongMessagesAreDelivered()
     {

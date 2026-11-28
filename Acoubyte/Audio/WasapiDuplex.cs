@@ -24,7 +24,8 @@ public sealed class WasapiDuplex : IAudioDuplex
         SingleWriter = true,
     });
     private readonly Task reader;
-    private WasapiOutputMonitor? monitor;
+    private WasapiMonitor? outputMonitor;
+    private WasapiMonitor? inputMonitor;
     private int disposed;
     private int failed;
 
@@ -88,6 +89,8 @@ public sealed class WasapiDuplex : IAudioDuplex
 
     public SpectrumMeter OutputMeter { get; } = new();
 
+    internal int CaptureRate => captureFormat.Format.SampleRate;
+
     public sealed record Endpoint(string Id, string Name, bool Loopback, bool Default)
     {
         public string Label => Loopback ? $"回采 · {Name}" : Name;
@@ -110,12 +113,18 @@ public sealed class WasapiDuplex : IAudioDuplex
         cancellationToken.ThrowIfCancellationRequested();
         Task playing = provider.PlayAsync(waveform, cancellationToken);
         if (!playing.IsFaulted)
-            Volatile.Read(ref monitor)?.Enqueue(waveform, cancellationToken);
+            Volatile.Read(ref outputMonitor)?.Enqueue(waveform, cancellationToken);
         await playing.ConfigureAwait(false);
         await Task.Delay(PlaybackBuffer + 18, cancellationToken).ConfigureAwait(false);
     }
 
-    internal void SetMonitor(WasapiOutputMonitor? output) => Volatile.Write(ref monitor, output);
+    internal void SetMonitor(WasapiMonitor? monitor, bool input)
+    {
+        if (input)
+            Volatile.Write(ref inputMonitor, monitor);
+        else
+            Volatile.Write(ref outputMonitor, monitor);
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -192,6 +201,7 @@ public sealed class WasapiDuplex : IAudioDuplex
                 float[] samples = resampler.Push(data);
                 InputMeter.Push(samples);
                 Input?.Invoke(samples);
+                Volatile.Read(ref inputMonitor)?.PushCapture(data);
             }
         }
         catch (Exception exception)

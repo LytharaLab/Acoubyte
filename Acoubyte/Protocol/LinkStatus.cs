@@ -25,4 +25,17 @@ public sealed record LinkStatus(LinkStatus.Phase State, string Detail, byte Tran
     public int ReceiveCarrierHz { get; init; }
 
     public Guid? ConversationId { get; init; }
+
+    public MessageSendProgress? SendProgress { get; init; }
+}
+
+public readonly record struct MessageSendProgress(Guid MessageId, long ConfirmedBytes, long TotalBytes,
+    MessageSendState State, bool CanCancel);
+
+public enum MessageSendState
+{
+    Sending,
+    Cancelling,
+    Delivered,
+    Cancelled,
 }
