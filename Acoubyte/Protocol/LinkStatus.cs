@@ -23,4 +23,6 @@ public sealed record LinkStatus(LinkStatus.Phase State, string Detail, byte Tran
     public int TransmitCarrierHz { get; init; }
 
     public int ReceiveCarrierHz { get; init; }
+
+    public Guid? ConversationId { get; init; }
 }

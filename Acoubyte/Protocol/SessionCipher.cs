@@ -22,6 +22,7 @@ internal sealed class SessionCipher : IDisposable
         this.caller = caller;
         txProof = localProof.ToArray();
         rxProof = remoteProof.ToArray();
+        Transcript = context.ToArray();
         sessionId = BinaryPrimitives.ReadUInt64LittleEndian(context);
         Span<byte> keys = stackalloc byte[70];
         HKDF.DeriveKey(HashAlgorithmName.SHA256, secret, keys, context, "Acoubyte/1 directional keys and fingerprint"u8);
@@ -35,6 +36,8 @@ internal sealed class SessionCipher : IDisposable
     public string Fingerprint { get; }
 
     public ReadOnlySpan<byte> Proof => txProof;
+
+    public ReadOnlyMemory<byte> Transcript { get; }
 
     public bool Verify(ReadOnlySpan<byte> proof) => CryptographicOperations.FixedTimeEquals(proof, rxProof);
 

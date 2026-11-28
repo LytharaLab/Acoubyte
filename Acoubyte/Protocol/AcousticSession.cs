@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Threading.Channels;
 using Acoubyte.Audio;
 using Acoubyte.Modem;
+using Acoubyte.Storage;
 using Phase = Acoubyte.Protocol.LinkStatus.Phase;
 
 namespace Acoubyte.Protocol;
@@ -21,12 +22,15 @@ public sealed class AcousticSession : IAsyncDisposable
     private const byte PasswordFlag = 1;
     private const byte V34Flag = 2;
     private const byte ToneFlag = 4;
+    private const byte SignatureFlag = 8;
 
     private readonly IAudioDuplex audio;
     private readonly MessageStore store;
     private readonly TimeProvider time;
     private readonly bool supportV34;
     private readonly bool supportFixedTone;
+    private readonly SigningAccount? account;
+    private readonly ConversationArchive? archive;
     private readonly long started;
     private readonly AcousticReceiver receiver = new();
     private readonly Channel<Func<Task>> jobs = Channel.CreateUnbounded<Func<Task>>(new UnboundedChannelOptions
@@ -50,6 +54,9 @@ public sealed class AcousticSession : IAsyncDisposable
     private bool discoveryTone;
     private string incomingPassword = string.Empty;
     private string outgoingPassword = string.Empty;
+    private string? expectedPeer;
+    private PeerProof? peer;
+    private Guid? conversationId;
     private byte localCeiling = (byte)(ModemProfile.All.Count - 1);
     private byte commonCeiling;
     private TrainedModes txModes = TrainedModes.Fsk;
@@ -96,13 +103,15 @@ public sealed class AcousticSession : IAsyncDisposable
     }
 
     internal AcousticSession(IAudioDuplex audio, MessageStore store, TimeProvider? time, bool supportV34,
-        bool supportFixedTone = true)
+        bool supportFixedTone = true, SigningAccount? account = null, ConversationArchive? archive = null)
     {
         this.audio = audio;
         this.store = store;
         this.time = time ?? TimeProvider.System;
         this.supportV34 = supportV34;
         this.supportFixedTone = supportV34 && supportFixedTone;
+        this.account = account;
+        this.archive = archive;
         started = this.time.GetTimestamp();
         audio.Input += AppendInput;
         audio.Faulted += AudioFailed;
@@ -143,12 +152,13 @@ public sealed class AcousticSession : IAsyncDisposable
         return Task.CompletedTask;
     });
 
-    public Task DialAsync(string inboundPassword, string remotePassword, byte maxProfile) => Submit(async () =>
+    public Task DialAsync(string inboundPassword, string remotePassword, byte maxProfile, string? expectedFingerprint = null) => Submit(async () =>
     {
         if (step is not (Step.Idle or Step.Listening or Step.Linger))
             throw new InvalidOperationException("当前已有音频会话。");
         SetOptions(inboundPassword, maxProfile);
         Reset();
+        expectedPeer = expectedFingerprint is null ? null : PeerProof.NormalizeFingerprint(expectedFingerprint);
         caller = true;
         discoveryTone = supportFixedTone;
         callerId = Wire.FreshId();
@@ -182,10 +192,22 @@ public sealed class AcousticSession : IAsyncDisposable
         }
     });
 
-    public Task QueueAsync(MessageStore.TextMessage message) => Submit(() =>
+    public Task QueueAsync(MessageStore.TextMessage message, Guid? destination = null) => Submit(() =>
     {
-        if (step != Step.Active || phase != Phase.Online)
+        if (step != Step.Active || phase != Phase.Online || (destination.HasValue && destination != conversationId))
             throw new InvalidOperationException("请先建立音频连接。关闭期间暂停接收新消息。");
+        if (archive is not null && conversationId is { } id)
+        {
+            try
+            {
+                archive.Append(id, message, "待确认");
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                throw new InvalidOperationException($"无法保存待发送消息。{exception.Message}", exception);
+            }
+        }
+
         transfer!.Enqueue(message);
         MessageChanged?.Invoke(message, "待确认");
         Publish();
@@ -369,11 +391,15 @@ public sealed class AcousticSession : IAsyncDisposable
             if (step is Step.Listening || (step == Step.Linger && listen)
                 || (step == Step.Discovery && from < callerId))
             {
+                string? pin = step == Step.Discovery ? expectedPeer : null;
                 Reset();
+                expectedPeer = pin;
                 callerId = from;
                 answererId = Wire.FreshId();
                 discoveryTone = frame.Format.FixedTone;
                 offerFlags = incomingPassword.Length > 0 ? PasswordFlag : (byte)0;
+                if (account is not null)
+                    offerFlags |= SignatureFlag;
                 Set(Step.Offered, Phase.Discovering, "收到呼叫，等待应答时隙及对端确认");
             }
 
@@ -433,7 +459,12 @@ public sealed class AcousticSession : IAsyncDisposable
 
         if (kind == Wire.Kind.Reject && caller && body.Length == 1)
         {
-            Reset(failure: body[0] == 1 ? "连接口令不匹配或对端未通过密钥验证。" : "对端结束了协商。");
+            Reset(failure: body[0] switch
+            {
+                1 => "连接口令不匹配或对端未通过密钥验证。",
+                2 => "对端拒绝了账号签名。",
+                _ => "对端结束了协商。",
+            });
             return;
         }
 
@@ -485,9 +516,9 @@ public sealed class AcousticSession : IAsyncDisposable
         switch (kind)
         {
             case Wire.Kind.Confirm when !caller && step is Step.WaitConfirm or Step.WaitMeasure:
-                if (!cipher!.Verify(body))
+                if (!VerifyConfirmation(body, out string? failure))
                 {
-                    await RejectAuthenticationAsync(frame.Format.FixedTone).ConfigureAwait(false);
+                    await RejectAuthenticationAsync(frame.Format.FixedTone, failure).ConfigureAwait(false);
                     break;
                 }
 
@@ -498,14 +529,16 @@ public sealed class AcousticSession : IAsyncDisposable
                     ? "已测量来向 L1/L2，发送反向线路探测" : "密钥已确认，等待对端训练");
                 expires = Now + 42_000;
                 await PauseAsync(Guard).ConfigureAwait(false);
-                byte[] confirmation = Enhanced ? [.. cipher.Proof, rxLinePlan] : cipher.Proof.ToArray();
+                byte[] confirmation = Confirmation();
+                if (Enhanced)
+                    confirmation = [.. confirmation, rxLinePlan];
                 FrameFormat answerFormat = lineReceived ? LineFormat(true, frame.Format.Differential, frame.Format.FixedTone)
                     : new FrameFormat(0, FixedTone: frame.Format.FixedTone);
                 await SendSecureAsync(Wire.Kind.Confirmed, confirmation, answerFormat).ConfigureAwait(false);
                 break;
             case Wire.Kind.Confirmed when caller && step == Step.WaitConfirmed:
                 var proof = body.AsMemory();
-                if (Enhanced && body.Length == cipher!.Proof.Length + 1 && V34Signals.ValidPlan(body[^1]))
+                if (Enhanced && body.Length == ConfirmationLength + 1 && V34Signals.ValidPlan(body[^1]))
                 {
                     proof = proof[..^1];
                     txLinePlan = body[^1];
@@ -517,9 +550,15 @@ public sealed class AcousticSession : IAsyncDisposable
                     break;
                 }
 
-                if (!cipher!.Verify(proof.Span))
+                if (!VerifyConfirmation(proof.Span, out string? confirmationFailure))
                 {
-                    Reset(failure: "未能确认对端的会话密钥。");
+                    if (confirmationFailure is not null)
+                    {
+                        await PauseAsync(Guard).ConfigureAwait(false);
+                        await SendPlainAsync(Wire.Kind.Cancel, 0, []).ConfigureAwait(false);
+                    }
+
+                    Reset(failure: confirmationFailure ?? "未能确认对端的会话密钥。");
                     break;
                 }
 
@@ -611,6 +650,12 @@ public sealed class AcousticSession : IAsyncDisposable
         }
 
         (answererId, offerFlags) = offers.Single();
+        if ((offerFlags & SignatureFlag) == 0 && (account is not null || expectedPeer is not null))
+        {
+            await SendPlainAsync(Wire.Kind.Cancel, 0, []).ConfigureAwait(false);
+            Reset(failure: "对端版本不支持账号签名，请更新后重新连接。");
+            return;
+        }
         if (PasswordRequired && outgoingPassword.Length == 0)
         {
             await SendPlainAsync(Wire.Kind.Cancel, 0, []).ConfigureAwait(false);
@@ -626,12 +671,43 @@ public sealed class AcousticSession : IAsyncDisposable
         await SendHandshakeAsync().ConfigureAwait(false);
     }
 
-    private async Task RejectAuthenticationAsync(bool fixedTone)
+    private int ConfirmationLength => cipher!.Proof.Length + (account is null ? 0 : PeerProof.Size);
+
+    private byte[] Confirmation() => account is null ? cipher!.Proof.ToArray()
+        : [.. cipher!.Proof, .. account.Sign(cipher.Transcript.Span, caller)];
+
+    private bool VerifyConfirmation(ReadOnlySpan<byte> body, out string? failure)
+    {
+        failure = null;
+        int proofSize = cipher!.Proof.Length;
+        if (body.Length < proofSize || !cipher.Verify(body[..proofSize]))
+            return false;
+        if (account is null)
+            return body.Length == proofSize;
+        if (PeerProof.Verify(body[proofSize..], cipher.Transcript.Span, !caller) is not { } signed
+            || (peer is not null && signed != peer))
+        {
+            failure = "对端账号签名无效。";
+            return false;
+        }
+
+        if (expectedPeer is not null && signed.Fingerprint != expectedPeer)
+        {
+            failure = "对端账号指纹与预期不符，已拒绝连接。";
+            return false;
+        }
+
+        peer = signed;
+        return true;
+    }
+
+    private async Task RejectAuthenticationAsync(bool fixedTone, string? failure = null)
     {
         nextIncomingCall = Now + 2000;
         await PauseAsync(Guard).ConfigureAwait(false);
-        await SendAsync(Wire.Plain(Wire.Kind.Reject, callerId, answererId, [1]), new FrameFormat(0, FixedTone: fixedTone)).ConfigureAwait(false);
-        Reset(failure: "来电口令未通过验证。");
+        await SendAsync(Wire.Plain(Wire.Kind.Reject, callerId, answererId, [failure is null ? (byte)1 : (byte)2]),
+            new FrameFormat(0, FixedTone: fixedTone)).ConfigureAwait(false);
+        Reset(failure: failure ?? "来电口令未通过验证。");
     }
 
     private async Task SendHandshakeAsync()
@@ -651,8 +727,9 @@ public sealed class AcousticSession : IAsyncDisposable
                 bool differential = detectedAnswer && commonCeiling > 0 && attempts == 1;
                 FrameFormat requestFormat = withLine ? LineFormat(false, differential, NativeTone) : RetryControl();
                 FrameFormat replyFormat = withLine ? LineFormat(true, differential, NativeTone) : requestFormat;
-                await SendSecureAsync(Wire.Kind.Confirm, cipher!.Proof.ToArray(), requestFormat).ConfigureAwait(false);
-                due = Now + AirTime(SecureOverhead + KeyAgreement.ProofSize + (Enhanced ? 1 : 0), replyFormat) + ResponseMargin;
+                await SendSecureAsync(Wire.Kind.Confirm, Confirmation(), requestFormat).ConfigureAwait(false);
+                due = Now + AirTime(SecureOverhead + Math.Max(KeyAgreement.ProofSize, ConfirmationLength) + (Enhanced ? 1 : 0),
+                    replyFormat) + ResponseMargin;
                 break;
             case Step.WaitReport:
                 bool replayReport = Enhanced && attempts == 2;
@@ -755,9 +832,46 @@ public sealed class AcousticSession : IAsyncDisposable
     private void BeginTransfer()
     {
         transfer = new TextTransfer(store);
-        transfer.Delivered += message => MessageChanged?.Invoke(message, "已送达");
-        transfer.Arrived += message => MessageChanged?.Invoke(message, "已接收");
-        transfer.Failed += message => MessageChanged?.Invoke(message, "发送未完成");
+        transfer.Delivered += message => CompleteOutgoing(message, "已送达");
+        transfer.Arrived += message =>
+        {
+            if (conversationId is { } id)
+                archive?.Append(id, message, "已接收");
+            MessageChanged?.Invoke(message, "已接收");
+        };
+        transfer.Failed += message => CompleteOutgoing(message, "发送未完成");
+    }
+
+    private void CompleteOutgoing(MessageStore.TextMessage message, string delivery)
+    {
+        if (archive is not null && conversationId is { } id)
+        {
+            try
+            {
+                archive.Update(id, message.Id, delivery);
+                File.Delete(message.Path);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                error = $"保存消息状态时出错。{exception.Message}";
+            }
+        }
+
+        MessageChanged?.Invoke(message, delivery);
+    }
+
+    private void GoOnline()
+    {
+        if (account is not null && peer is null)
+            throw new InvalidDataException("建立会话前必须验证对端签名。");
+        if (peer is { } authenticated)
+        {
+            Guid id = Guid.NewGuid();
+            archive?.Start(id, authenticated);
+            conversationId = id;
+        }
+
+        Set(Step.Active, Phase.Online, "双向音频通道已建立");
     }
 
     private async Task PollAsync()
@@ -804,7 +918,7 @@ public sealed class AcousticSession : IAsyncDisposable
         if (step == Step.AwaitFirst)
         {
             BeginTransfer();
-            Set(Step.Active, Phase.Online, "双向音频通道已建立");
+            GoOnline();
         }
 
         lastContact = Now;
@@ -852,7 +966,7 @@ public sealed class AcousticSession : IAsyncDisposable
             txProfile = reply.ReplyProfile;
         rxProfile = profile;
         if (step == Step.FirstPoll)
-            Set(Step.Active, Phase.Online, "双向音频通道已建立");
+            GoOnline();
 
         Apply(reply);
         if (request.State.HasFlag(Turn.Flags.Release) && reply.State.HasFlag(Turn.Flags.Release) && ClosingReady())
@@ -927,6 +1041,8 @@ public sealed class AcousticSession : IAsyncDisposable
     private bool ValidOffer(byte flags, bool fixedTone)
     {
         byte supported = (byte)(PasswordFlag | (supportV34 ? V34Flag : 0) | (supportFixedTone ? ToneFlag : 0));
+        if (account is not null)
+            supported |= SignatureFlag;
         return (flags & ~supported) == 0 && ((flags & ToneFlag) != 0) == fixedTone
             && (!fixedTone || (flags & V34Flag) != 0);
     }
@@ -985,6 +1101,9 @@ public sealed class AcousticSession : IAsyncDisposable
         discoveryTone = false;
         callerId = answererId = 0;
         outgoingPassword = string.Empty;
+        expectedPeer = null;
+        peer = null;
+        conversationId = null;
         offerFlags = commonCeiling = txLinePlan = rxLinePlan = 0;
         detectedAnswer = false;
         SetModes(TrainedModes.Fsk, TrainedModes.Fsk);
@@ -1021,6 +1140,7 @@ public sealed class AcousticSession : IAsyncDisposable
             corrections, retries, transfer?.Queued ?? 0, visibleLink ? cipher?.Fingerprint : null,
             visibleLink && PasswordRequired, error)
         {
+            ConversationId = visibleLink ? conversationId : null,
             TransmitCarrierHz = visibleLink && txProfile > 0 ? ModemProfile.All[txProfile].CarrierHz(txModes.Alternate(txProfile)) : 0,
             ReceiveCarrierHz = visibleLink && rxProfile > 0 ? ModemProfile.All[rxProfile].CarrierHz(rxModes.Alternate(rxProfile)) : 0,
         };

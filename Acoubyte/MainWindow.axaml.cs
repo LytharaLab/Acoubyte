@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using Acoubyte.Audio;
 using Acoubyte.Modem;
 using Acoubyte.Protocol;
+using Acoubyte.Storage;
 using Acoubyte.Ui;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -56,6 +57,18 @@ public sealed partial class MainWindow : Window
     private async void WindowOpened(object? sender, EventArgs args)
     {
         spectrumTimer.Start();
+        try
+        {
+            RefreshHistory(null);
+            if (OperatingSystem.IsWindows())
+                LoadStartupSettings();
+        }
+        catch (Exception exception)
+        {
+            ShowError(exception.Message);
+            return;
+        }
+
         await OperateAsync(RefreshDevicesAsync);
     }
 
@@ -72,16 +85,12 @@ public sealed partial class MainWindow : Window
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("音频设备后端需要 Windows WASAPI。");
         await CloseAudioAsync();
-        var previousInput = InputDevice.SelectedItem as WasapiDuplex.Endpoint;
-        var previousOutput = OutputDevice.SelectedItem as WasapiDuplex.Endpoint;
         var (inputs, outputs) = await Task.Run(WasapiDuplex.Enumerate);
         changingDevices = true;
         InputDevice.ItemsSource = inputs;
         OutputDevice.ItemsSource = outputs;
-        InputDevice.SelectedItem = inputs.FirstOrDefault(device => device.Id == previousInput?.Id && device.Loopback == previousInput.Loopback)
-            ?? inputs.FirstOrDefault();
-        OutputDevice.SelectedItem = outputs.FirstOrDefault(device => device.Id == previousOutput?.Id) ?? outputs.FirstOrDefault();
-        changingDevices = false;
+        MonitorDevice.ItemsSource = outputs;
+        SelectConfiguredDevices();
         if (inputs.Count == 0 || outputs.Count == 0)
             ShowError("没有找到可用的输入和输出组合。接入音频设备后点击刷新。");
     }
@@ -90,6 +99,10 @@ public sealed partial class MainWindow : Window
     {
         if (!initialized || changingDevices || listening || state.Busy)
             return;
+        if (InputDevice.SelectedItem is WasapiDuplex.Endpoint input)
+            settings = settings with { InputId = input.Id, InputLoopback = input.Loopback };
+        if (OutputDevice.SelectedItem is WasapiDuplex.Endpoint output)
+            settings = settings with { OutputId = output.Id };
         if (audio is not null)
             await OperateAsync(CloseAudioAsync);
         else
@@ -137,8 +150,9 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        string? expected = ExpectedFingerprint();
         await OpenAudioAsync();
-        await link!.DialAsync(InboundPassword.Text ?? string.Empty, OutboundPassword.Text ?? string.Empty, ModeCeiling);
+        await link!.DialAsync(InboundPassword.Text ?? string.Empty, OutboundPassword.Text ?? string.Empty, ModeCeiling, expected);
         ApplyState(link.Status);
     });
 
@@ -151,9 +165,10 @@ public sealed partial class MainWindow : Window
         if (InputDevice.SelectedItem is not WasapiDuplex.Endpoint input || OutputDevice.SelectedItem is not WasapiDuplex.Endpoint output)
             throw new InvalidOperationException("请分别选择输入和输出设备。");
 
+        account ??= SigningAccount.Open(LocalFiles.Root);
         WasapiDuplex device = await Task.Run(() => new WasapiDuplex(input, output));
         audio = device;
-        var current = new AcousticSession(device, store);
+        var current = new AcousticSession(device, store, null, supportV34: true, account: account, archive: archive);
         link = current;
         device.Faulted += exception => Dispatcher.UIThread.Post(() => AudioFault(device, exception));
         current.StatusChanged += snapshot => Dispatcher.UIThread.Post(() =>
@@ -161,7 +176,14 @@ public sealed partial class MainWindow : Window
             if (link == current)
                 ApplyState(snapshot);
         });
-        current.MessageChanged += (message, delivery) => Dispatcher.UIThread.Post(() => ShowMessage(message, delivery));
+        current.MessageChanged += (message, _) =>
+        {
+            if (current.Status.ConversationId is { } id)
+                Dispatcher.UIThread.Post(() => ShowMessage(id, message.Id));
+        };
+        await ApplyMonitorAsync();
+        if (audio != device)
+            throw new IOException("音频设备已不可用。");
         UpdateUi();
     }
 
@@ -191,8 +213,15 @@ public sealed partial class MainWindow : Window
         listening = false;
         try
         {
-            if (oldLink is not null)
-                await oldLink.DisposeAsync();
+            try
+            {
+                await CloseMonitorAsync(oldAudio);
+            }
+            finally
+            {
+                if (oldLink is not null)
+                    await oldLink.DisposeAsync();
+            }
         }
         finally
         {
@@ -268,7 +297,8 @@ public sealed partial class MainWindow : Window
 
     private async Task ImportAsync(Func<CancellationToken, Task<(MessageStore.TextMessage? Message, string? Draft)>> import)
     {
-        if (importing || closing || state.State != Phase.Online || link is not { } current)
+        if (importing || closing || !ViewingLiveConversation || state.State != Phase.Online
+            || selectedConversation is not { } destination || link is not { } current)
             return;
         importing = true;
         UpdateComposer();
@@ -279,9 +309,9 @@ public sealed partial class MainWindow : Window
             prepared = message;
             if (prepared is null)
                 return;
-            if (link != current)
+            if (link != current || current.Status.ConversationId != destination.Id)
                 throw new IOException("音频连接已经结束，文本未发送。");
-            await current.QueueAsync(prepared);
+            await current.QueueAsync(prepared, destination.Id);
             prepared = null;
             if (draft is not null && Composer.Text == draft)
                 Composer.Clear();
@@ -330,7 +360,7 @@ public sealed partial class MainWindow : Window
             });
             if (destination is null)
                 return;
-            await using Stream source = File.OpenRead(entry.Message.Path);
+            await using Stream source = new FileStream(entry.Message.Path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             await using Stream target = await destination.OpenWriteAsync();
             if (target.CanSeek)
                 target.SetLength(0);
@@ -343,24 +373,24 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void ShowMessage(MessageStore.TextMessage message, string delivery)
-    {
-        if (byId.TryGetValue(message.Id, out ChatEntry? existing))
-        {
-            existing.Update(delivery);
-            return;
-        }
-
-        var entry = new ChatEntry(message, delivery);
-        byId.Add(message.Id, entry);
-        conversation.Add(entry);
-        EmptyChat.IsVisible = false;
-        Dispatcher.UIThread.Post(() => Conversation.ScrollIntoView(entry), DispatcherPriority.Background);
-    }
-
     private void ApplyState(LinkStatus snapshot)
     {
+        Guid? previous = state.ConversationId;
         state = snapshot;
+        if (state.ConversationId != previous)
+        {
+            liveDraft = null;
+            Composer.Clear();
+            try
+            {
+                RefreshHistory(state.ConversationId ?? selectedConversation?.Id);
+            }
+            catch (Exception exception)
+            {
+                ShowError(exception.Message);
+            }
+        }
+
         if (snapshot.Error is { } failure && failure != lastLinkError)
             ShowError(failure);
         lastLinkError = snapshot.Error;
@@ -382,7 +412,7 @@ public sealed partial class MainWindow : Window
             Phase.Idle => "待命",
             Phase.Listening => "监听中",
             Phase.Discovering => "发现对端",
-            Phase.Authenticating => "密钥确认",
+            Phase.Authenticating => "密钥与账号验证",
             Phase.Probing => "线路探测",
             Phase.Negotiating => "速率协商",
             Phase.Online => "已连接",
@@ -404,21 +434,21 @@ public sealed partial class MainWindow : Window
         Interference.Foreground = state.Impairment > 0.25 ? Caution : state.Impairment is not null ? Mint : Quiet;
         CorrectionCount.Text = $"纠错 {state.Corrections:N0} bit   ·   重传 {state.Retries:N0}";
         Fingerprint.Text = state.Fingerprint is null ? "会话指纹  —" :
-            $"会话指纹  {state.Fingerprint}   ·   {(state.PasswordAuthenticated ? "口令已验证" : "对端身份待核对")}";
-        QueueLabel.Text = state.Queued > 0 ? $"待确认 {state.Queued} 条" : "";
-        EmptyText.Text = state.Connected ? "通道已接通，可以发送第一条消息" : "建立音频连接后即可交换文本";
+            $"会话指纹  {state.Fingerprint}{(state.PasswordAuthenticated ? "   ·   口令已验证" : "")}";
         InputCapture.Text = audio is null ? "监看未开启" : "正在采样";
 
         bool available = !operating && !closing;
         bool canChange = available && !listening && !state.Busy;
         InputDevice.IsEnabled = canChange;
         OutputDevice.IsEnabled = canChange;
+        UpdateSettingsUi(available, canChange);
         PreviewButton.IsEnabled = canChange && HaveDevices;
         ToneButton.IsEnabled = canChange && HaveDevices;
         RefreshButton.IsEnabled = canChange;
         InboundPassword.IsEnabled = canChange;
         ModeBox.IsEnabled = canChange;
         OutboundPassword.IsEnabled = available && !state.Busy;
+        ExpectedPeer.IsEnabled = available && !state.Busy && selectedConversation is null;
         ListenButton.Content = listening ? "停止监听" : "开始监听";
         ListenButton.IsEnabled = available && !state.Busy && HaveDevices;
         PreviewButton.Content = audio is null ? "开启监看" : "关闭监看";
@@ -428,16 +458,17 @@ public sealed partial class MainWindow : Window
             Phase.Online => "结束连接",
             Phase.Closing => "正在关闭…",
             _ when state.Busy => "取消连接",
-            _ => "建立连接",
+            _ => selectedConversation is null ? "建立连接" : "重拨此账号",
         };
         ConnectButton.Classes.Set("primary", !state.Busy);
         ConnectButton.Classes.Set("danger", state.Busy);
+        UpdateHistoryUi(available);
         UpdateComposer();
     }
 
     private void UpdateComposer()
     {
-        bool online = state.State == Phase.Online && !closing;
+        bool online = state.State == Phase.Online && ViewingLiveConversation && !closing;
         Composer.IsEnabled = online;
         SendButton.IsEnabled = online && !importing && !string.IsNullOrEmpty(Composer.Text);
         FileButton.IsEnabled = online && !importing;

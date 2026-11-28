@@ -5,13 +5,13 @@ using Avalonia.Media;
 
 namespace Acoubyte.Ui;
 
-public sealed class ChatEntry(MessageStore.TextMessage message, string delivery) : INotifyPropertyChanged
+public sealed class ChatEntry(MessageStore.TextMessage message, string delivery, DateTimeOffset timestamp) : INotifyPropertyChanged
 {
     private static readonly IBrush Outgoing = new SolidColorBrush(Color.Parse("#173831"));
     private static readonly IBrush Incoming = new SolidColorBrush(Color.Parse("#1A2A3A"));
     private static readonly IBrush OutgoingEdge = new SolidColorBrush(Color.Parse("#2D5C51"));
     private static readonly IBrush IncomingEdge = new SolidColorBrush(Color.Parse("#374E65"));
-    private readonly string timestamp = DateTime.Now.ToString("HH:mm:ss");
+    private readonly string time = timestamp.ToLocalTime().ToString("HH:mm:ss");
     private string delivery = delivery;
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -24,7 +24,7 @@ public sealed class ChatEntry(MessageStore.TextMessage message, string delivery)
 
     public bool CanCopy => !Message.Truncated;
 
-    public string Metadata => $"{(Message.Outgoing ? "我" : "对端")}  ·  {timestamp}  ·  {delivery}  ·  {Message.ByteCount:N0} B";
+    public string Metadata => $"{(Message.Outgoing ? "我" : "对端")}  ·  {time}  ·  {delivery}  ·  {Message.ByteCount:N0} B";
 
     public HorizontalAlignment Alignment => Message.Outgoing ? HorizontalAlignment.Right : HorizontalAlignment.Left;
 

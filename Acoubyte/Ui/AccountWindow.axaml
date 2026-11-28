@@ -1,0 +1,26 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="Acoubyte.Ui.AccountWindow" Width="560" SizeToContent="Height"
+        CanResize="False" WindowStartupLocation="CenterOwner">
+    <StackPanel Margin="20" Spacing="9">
+        <TextBlock x:Name="Summary" Classes="section" TextWrapping="Wrap" />
+        <TextBlock Text="账号指纹" Classes="muted" />
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+            <TextBox x:Name="FingerprintValue" IsReadOnly="True" FontFamily="Consolas" FontSize="11" AutomationProperties.Name="完整账号指纹" />
+            <Button Grid.Column="1" Content="复制" Click="CopyClicked" />
+        </Grid>
+        <TextBlock Text="Ed25519 公钥" Classes="muted" />
+        <TextBox x:Name="PublicKeyValue" IsReadOnly="True" FontFamily="Consolas" AutomationProperties.Name="公钥" />
+        <StackPanel x:Name="PeerDetails" Spacing="9" IsVisible="False">
+            <TextBlock Text="本次会话签名" Classes="muted" />
+            <TextBox x:Name="SignatureValue" IsReadOnly="True" FontFamily="Consolas" TextWrapping="Wrap" AutomationProperties.Name="会话签名" />
+            <TextBlock Text="通过当面或其他可信渠道获取对方的完整指纹，再粘贴核对。" Classes="muted" TextWrapping="Wrap" />
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <TextBox x:Name="VerifyValue" PlaceholderText="粘贴已独立核实的指纹" MaxLength="128" AutomationProperties.Name="待核对指纹" />
+                <Button Grid.Column="1" Content="核对指纹" Classes="primary" Click="VerifyClicked" />
+            </Grid>
+        </StackPanel>
+        <TextBlock x:Name="Feedback" TextWrapping="Wrap" IsVisible="False" />
+        <Button Content="关闭" IsCancel="True" HorizontalAlignment="Right" Click="CloseClicked" />
+    </StackPanel>
+</Window>

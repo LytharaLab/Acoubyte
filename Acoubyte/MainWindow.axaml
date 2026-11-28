@@ -18,13 +18,18 @@
                     <TextBlock Text="点对点音频通信" Classes="muted" FontSize="12" Margin="1,-2,0,0" />
                 </StackPanel>
             </StackPanel>
-            <Border Grid.Column="1" BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="22"
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+              <Button x:Name="ProfileButton" Content="配置 · 默认" Click="ProfilesClicked" MaxWidth="190"
+                      AutomationProperties.Name="配置管理" />
+              <Button x:Name="LocalAccountButton" Content="本机账号" Click="LocalAccountClicked" />
+              <Border BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="22"
                     Padding="13,8" VerticalAlignment="Center" Background="{StaticResource PanelBrush}">
                 <StackPanel Orientation="Horizontal" Spacing="8">
                     <Ellipse x:Name="StateLight" Width="8" Height="8" Fill="{StaticResource QuietBrush}" VerticalAlignment="Center" />
                     <TextBlock x:Name="StateBadge" Text="待命" Classes="muted" FontSize="12" />
                 </StackPanel>
-            </Border>
+              </Border>
+            </StackPanel>
         </Grid>
 
         <Grid Grid.Row="1" ColumnDefinitions="*,*" ColumnSpacing="14">
@@ -96,11 +101,11 @@
             </Grid>
         </Border>
 
-        <Grid Grid.Row="3" ColumnDefinitions="332,*" ColumnSpacing="14">
+        <Grid Grid.Row="3" ColumnDefinitions="282,*" ColumnSpacing="14">
             <Border Classes="card" ClipToBounds="True">
                 <Grid RowDefinitions="*,Auto">
                     <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-                      <StackPanel Margin="16,13,16,11" Spacing="9">
+                      <StackPanel Margin="16,13,16,11" Spacing="6">
                         <Grid ColumnDefinitions="*,Auto">
                             <TextBlock Text="音频设备" Classes="section" VerticalAlignment="Center" />
                             <Button Grid.Column="1" x:Name="RefreshButton" Content="刷新设备" Classes="small link" Click="RefreshClicked" />
@@ -115,6 +120,10 @@
                             <Button x:Name="PreviewButton" Content="开启监看" Click="PreviewClicked" HorizontalAlignment="Stretch" />
                             <Button Grid.Column="1" x:Name="ToneButton" Content="输出试音" Click="ToneClicked" HorizontalAlignment="Stretch" />
                         </Grid>
+                        <CheckBox x:Name="MonitorEnabled" Content="播放输出通道声音" IsCheckedChanged="MonitorChanged"
+                                  ToolTip.Tip="把发送的调制声音同时播放到指定扬声器。" />
+                        <ComboBox x:Name="MonitorDevice" HorizontalAlignment="Stretch" SelectionChanged="MonitorChanged"
+                                  PlaceholderText="选择监听扬声器" AutomationProperties.Name="监听扬声器" MaxDropDownHeight="310" />
                         <Border Height="1" Background="{StaticResource LineBrush}" Margin="0,3" />
                         <Expander x:Name="ConnectionSettings" Header="连接设置" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                                   Background="{StaticResource FieldBrush}" CornerRadius="8" Padding="10,6" Margin="0,0,0,1">
@@ -123,6 +132,9 @@
                                 <TextBox x:Name="InboundPassword" PasswordChar="●" PlaceholderText="留空则允许无口令连接" AutomationProperties.Name="来电口令" />
                                 <TextBlock Text="对端口令" Classes="muted" FontSize="12" />
                                 <TextBox x:Name="OutboundPassword" PasswordChar="●" PlaceholderText="对端要求口令时填写" AutomationProperties.Name="对端口令" />
+                                <TextBlock Text="预期对端账号指纹" Classes="muted" FontSize="12" />
+                                <TextBox x:Name="ExpectedPeer" PlaceholderText="可选 · 首次连接时核对"
+                                         AutomationProperties.Name="预期对端账号指纹" MaxLength="128" />
                                 <TextBlock Text="调制档位上限" Classes="muted" FontSize="12" />
                                 <ComboBox x:Name="ModeBox" SelectedIndex="0" HorizontalAlignment="Stretch" AutomationProperties.Name="调制档位上限">
                                     <ComboBoxItem Content="自动 · 双向探测" />
@@ -146,32 +158,64 @@
             </Border>
 
             <Border Grid.Column="1" Classes="card" ClipToBounds="True">
-                <Grid RowDefinitions="Auto,Auto,*,Auto">
-                    <Border Grid.Row="0" BorderThickness="0,0,0,1" BorderBrush="{StaticResource LineBrush}" Padding="16,12">
-                        <Grid ColumnDefinitions="*,Auto">
-                            <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+                <Grid RowDefinitions="Auto,Auto,*,Auto" ColumnDefinitions="144,*">
+                    <Border Grid.RowSpan="4" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,1,0">
+                        <Grid RowDefinitions="Auto,Auto,*" Margin="8,11,8,8" RowSpacing="7">
+                            <TextBlock Text="会话记录" Classes="section" Margin="4,0" />
+                            <Button Grid.Row="1" x:Name="NewConversationButton" Content="新连接" Click="NewConversationClicked"
+                                    HorizontalAlignment="Stretch" Classes="small" />
+                            <ListBox Grid.Row="2" x:Name="History" Background="Transparent" BorderThickness="0"
+                                     SelectionChanged="HistoryChanged" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                     AutomationProperties.Name="会话记录">
+                                <ListBox.Styles>
+                                    <Style Selector="ListBoxItem">
+                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                        <Setter Property="Padding" Value="5,7" />
+                                    </Style>
+                                </ListBox.Styles>
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate x:DataType="ui:ConversationListItem">
+                                        <StackPanel Spacing="3">
+                                            <TextBlock Text="{Binding Account}" Classes="mono" FontSize="11" />
+                                            <TextBlock Text="{Binding Detail}" Classes="quiet" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </Grid>
+                    </Border>
+                    <Border Grid.Column="1" BorderThickness="0,0,0,1" BorderBrush="{StaticResource LineBrush}" Padding="12,11">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="5">
+                            <StackPanel Spacing="4" VerticalAlignment="Center">
+                              <StackPanel Orientation="Horizontal" Spacing="7">
                                 <PathIcon Width="15" Height="15" Foreground="{StaticResource MintBrush}"
                                           Data="M3 3h18v14H9l-6 5zm2 2v12.7L8.3 15H19V5zm3 3h8v2H8zm0 4h6v1H8z" />
                                 <TextBlock Text="文本会话" Classes="section" VerticalAlignment="Center" />
+                              </StackPanel>
+                              <TextBlock x:Name="ConversationCaption" Text="尚未选择会话" Classes="quiet" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
-                            <TextBlock Grid.Column="1" x:Name="QueueLabel" Text="" Classes="quiet" VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                <TextBlock x:Name="QueueLabel" Text="" Classes="quiet" VerticalAlignment="Center" />
+                                <Button x:Name="PeerAccountButton" Content="对端账号" Classes="small" Click="PeerAccountClicked" />
+                                <Button x:Name="ClearButton" Content="清空对话" Classes="small danger" Click="ClearConversationClicked" />
+                            </StackPanel>
                         </Grid>
                     </Border>
-                    <Border Grid.Row="1" x:Name="ErrorBanner" IsVisible="False" Background="#34242B" BorderBrush="#774754" BorderThickness="1"
+                    <Border Grid.Row="1" Grid.Column="1" x:Name="ErrorBanner" IsVisible="False" Background="#34242B" BorderBrush="#774754" BorderThickness="1"
                             CornerRadius="8" Padding="10,6" Margin="12,9,12,0">
                         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                             <TextBlock x:Name="ErrorText" Foreground="{StaticResource DangerBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
                             <Button Grid.Column="1" Content="关闭" Classes="small" Click="DismissError" />
                         </Grid>
                     </Border>
-                    <Grid Grid.Row="2" Background="{StaticResource FieldBrush}" MinHeight="72" Margin="0,1,0,0">
+                    <Grid Grid.Row="2" Grid.Column="1" Background="{StaticResource FieldBrush}" MinHeight="72" Margin="0,1,0,0">
                         <StackPanel x:Name="EmptyChat" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8" Margin="6">
                             <Border Width="44" Height="40" HorizontalAlignment="Center" CornerRadius="12"
                                     Background="#1A2C3A" BorderBrush="#354C5F" BorderThickness="1">
                                 <PathIcon Width="21" Height="21" Foreground="{StaticResource QuietBrush}"
                                           Data="M3 3h18v14H9l-6 5zm2 2v12.7L8.3 15H19V5zm3 3h8v2H8zm0 4h6v1H8z" />
                             </Border>
-                            <TextBlock x:Name="EmptyText" Text="建立音频连接后即可交换文本" Classes="muted" HorizontalAlignment="Center" />
+                            <TextBlock x:Name="EmptyText" Text="建立音频连接后即可交换文本" Classes="muted" TextWrapping="Wrap" TextAlignment="Center" />
                         </StackPanel>
                         <ListBox x:Name="Conversation" Background="Transparent" BorderThickness="0" Margin="12,6"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="会话消息">
@@ -183,7 +227,7 @@
                             </ListBox.Styles>
                             <ListBox.ItemTemplate>
                                 <DataTemplate x:DataType="ui:ChatEntry">
-                                    <Border HorizontalAlignment="{Binding Alignment}" Width="440" MaxWidth="440" Padding="11,8"
+                                    <Border HorizontalAlignment="{Binding Alignment}" MaxWidth="440" Padding="11,8"
                                             Background="{Binding Fill}" BorderBrush="{Binding Edge}" BorderThickness="1" CornerRadius="10">
                                         <StackPanel Spacing="5">
                                             <TextBlock Text="{Binding Metadata}" Classes="quiet" TextWrapping="Wrap" />
@@ -199,7 +243,7 @@
                             </ListBox.ItemTemplate>
                         </ListBox>
                     </Grid>
-                    <Border Grid.Row="3" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,0,0" Padding="12,9">
+                    <Border Grid.Row="3" Grid.Column="1" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,0,0" Padding="12,9">
                         <Grid ColumnDefinitions="*,Auto" RowDefinitions="*,Auto" ColumnSpacing="9" RowSpacing="5">
                             <TextBox Grid.RowSpan="2" x:Name="Composer" AcceptsReturn="True" TextWrapping="Wrap" PlaceholderText="输入文本消息…"
                                      MinHeight="68" MaxHeight="135" TextChanged="ComposeChanged" KeyDown="ComposeKeyDown"

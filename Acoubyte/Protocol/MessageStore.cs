@@ -23,10 +23,11 @@ public sealed class MessageStore : IDisposable
 
     public string NewPath(Guid id) => Path.Combine(directory, id.ToString("N") + ".txt");
 
-    public TextMessage Finish(Guid id, bool outgoing)
+    public TextMessage Finish(Guid id, bool outgoing) => Read(NewPath(id), id, outgoing);
+
+    internal static TextMessage Read(string path, Guid id, bool outgoing)
     {
-        string path = NewPath(id);
-        using var file = File.OpenRead(path);
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         using var reader = new StreamReader(file, Utf8, detectEncodingFromByteOrderMarks: false);
         var buffer = new char[4001];
         int count = reader.ReadBlock(buffer, 0, buffer.Length);

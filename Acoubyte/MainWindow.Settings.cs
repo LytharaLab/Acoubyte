@@ -1,0 +1,185 @@
+using Acoubyte.Audio;
+using Acoubyte.Protocol;
+using Acoubyte.Storage;
+using Acoubyte.Ui;
+using Avalonia.Interactivity;
+using Avalonia.Threading;
+
+namespace Acoubyte;
+
+public sealed partial class MainWindow
+{
+    private readonly ProfileStore profileStore = new(LocalFiles.Root);
+    private ProfileStore.Summary activeProfile = new(Guid.Empty, "默认");
+    private ProfileStore.Settings settings = new();
+    private SigningAccount? account;
+    private WasapiOutputMonitor? monitor;
+
+    private void LoadStartupSettings()
+    {
+        var data = profileStore.List();
+        activeProfile = data.Profiles.Single(item => item.Id == data.Active);
+        ApplySettings(profileStore.Load(data.Active));
+    }
+
+    private void ApplySettings(ProfileStore.Settings value)
+    {
+        settings = value;
+        changingDevices = true;
+        InboundPassword.Text = settings.InboundPassword;
+        OutboundPassword.Text = settings.OutboundPassword;
+        ExpectedPeer.Text = settings.ExpectedPeer;
+        ModeBox.SelectedIndex = settings.RobustMode ? 1 : 0;
+        MonitorEnabled.IsChecked = settings.MonitorOutput;
+        SelectConfiguredDevices();
+        UpdateUi();
+    }
+
+    private void SelectConfiguredDevices()
+    {
+        changingDevices = true;
+        try
+        {
+            var inputs = InputDevice.ItemsSource as IReadOnlyList<WasapiDuplex.Endpoint> ?? [];
+            var outputs = OutputDevice.ItemsSource as IReadOnlyList<WasapiDuplex.Endpoint> ?? [];
+            InputDevice.SelectedItem = settings.InputId is null ? inputs.FirstOrDefault()
+                : inputs.FirstOrDefault(item => item.Id == settings.InputId && item.Loopback == settings.InputLoopback);
+            OutputDevice.SelectedItem = settings.OutputId is null ? outputs.FirstOrDefault()
+                : outputs.FirstOrDefault(item => item.Id == settings.OutputId);
+            MonitorDevice.SelectedItem = settings.MonitorId is null ? outputs.FirstOrDefault()
+                : outputs.FirstOrDefault(item => item.Id == settings.MonitorId);
+            InputDevice.PlaceholderText = settings.InputId is null ? "选择输入设备" : "已保存的输入设备不可用";
+            OutputDevice.PlaceholderText = settings.OutputId is null ? "选择输出设备" : "已保存的输出设备不可用";
+            MonitorDevice.PlaceholderText = settings.MonitorId is null ? "选择监听扬声器" : "已保存的监听扬声器不可用";
+        }
+        finally
+        {
+            changingDevices = false;
+        }
+    }
+
+    private ProfileStore.Settings CaptureSettings()
+    {
+        var input = InputDevice.SelectedItem as WasapiDuplex.Endpoint;
+        return settings with
+        {
+            InputId = input?.Id ?? settings.InputId,
+            InputLoopback = input?.Loopback ?? settings.InputLoopback,
+            OutputId = (OutputDevice.SelectedItem as WasapiDuplex.Endpoint)?.Id ?? settings.OutputId,
+            MonitorId = (MonitorDevice.SelectedItem as WasapiDuplex.Endpoint)?.Id ?? settings.MonitorId,
+            MonitorOutput = MonitorEnabled.IsChecked == true,
+            InboundPassword = InboundPassword.Text ?? "",
+            OutboundPassword = OutboundPassword.Text ?? "",
+            RobustMode = ModeBox.SelectedIndex == 1,
+            ExpectedPeer = ExpectedPeer.Text?.Trim() ?? "",
+        };
+    }
+
+    private async void ProfilesClicked(object? sender, RoutedEventArgs args) => await OperateAsync(async () =>
+    {
+        if (listening || state.Busy)
+            return;
+        var dialog = new ProfileWindow(profileStore, CaptureSettings(), activeProfile);
+        await dialog.ShowDialog(this);
+        activeProfile = dialog.Active;
+        if (dialog.SelectedSettings is { } loaded)
+        {
+            await CloseAudioAsync();
+            ApplySettings(loaded);
+        }
+    });
+
+    private async void LocalAccountClicked(object? sender, RoutedEventArgs args) => await OperateAsync(async () =>
+    {
+        account ??= SigningAccount.Open(LocalFiles.Root);
+        await new AccountWindow(account.Fingerprint, account.PublicKey).ShowDialog(this);
+    });
+
+    private string? ExpectedFingerprint()
+    {
+        if (selectedConversation is { } previous)
+            return previous.Peer.Fingerprint;
+        return string.IsNullOrWhiteSpace(ExpectedPeer.Text) ? null : PeerProof.NormalizeFingerprint(ExpectedPeer.Text);
+    }
+
+    private async void MonitorChanged(object? sender, RoutedEventArgs args)
+    {
+        if (!initialized || changingDevices)
+            return;
+        settings = settings with
+        {
+            MonitorOutput = MonitorEnabled.IsChecked == true,
+            MonitorId = (MonitorDevice.SelectedItem as WasapiDuplex.Endpoint)?.Id ?? settings.MonitorId,
+        };
+        await OperateAsync(ApplyMonitorAsync);
+    }
+
+    private async Task ApplyMonitorAsync()
+    {
+        if (audio is not { } device)
+            return;
+        WasapiDuplex.Endpoint? target = MonitorDevice.SelectedItem as WasapiDuplex.Endpoint;
+        try
+        {
+            await CloseMonitorAsync(device);
+            if (MonitorEnabled.IsChecked != true || audio != device)
+                return;
+            if (target is null)
+                throw new InvalidOperationException("请选择可用的监听扬声器。");
+            if (target.Id == (OutputDevice.SelectedItem as WasapiDuplex.Endpoint)?.Id)
+                return;
+
+            var next = await Task.Run(() => new WasapiOutputMonitor(target, (output, exception) =>
+                Dispatcher.UIThread.Post(() => MonitorFault(output, exception))));
+            Exception? failure = next.Failure;
+            if (audio != device || failure is not null)
+            {
+                await next.DisposeAsync();
+                if (failure is not null)
+                    ShowError($"监听扬声器故障。{failure.Message}");
+                return;
+            }
+
+            monitor = next;
+            device.SetMonitor(next);
+        }
+        catch (Exception exception)
+        {
+            ShowError($"输出声音监听。{exception.Message}");
+        }
+    }
+
+    private async Task CloseMonitorAsync(WasapiDuplex? owner)
+    {
+        owner?.SetMonitor(null);
+        var old = monitor;
+        monitor = null;
+        if (old is not null)
+            await old.DisposeAsync();
+    }
+
+    private async void MonitorFault(WasapiOutputMonitor output, Exception exception)
+    {
+        if (monitor != output)
+            return;
+        try
+        {
+            await CloseMonitorAsync(audio);
+            ShowError($"监听扬声器故障。{exception.Message}");
+        }
+        catch (Exception cleanup)
+        {
+            ShowError($"监听扬声器故障。{exception.Message} {cleanup.Message}");
+        }
+    }
+
+    private void UpdateSettingsUi(bool available, bool canChange)
+    {
+        bool windows = OperatingSystem.IsWindows();
+        ProfileButton.Content = $"配置 · {activeProfile.Name}";
+        ProfileButton.IsEnabled = windows && canChange;
+        LocalAccountButton.IsEnabled = windows && available;
+        MonitorEnabled.IsEnabled = windows && available;
+        MonitorDevice.IsEnabled = windows && available && MonitorEnabled.IsChecked == true;
+    }
+}

@@ -10,7 +10,7 @@ namespace Acoubyte.Audio;
 [SupportedOSPlatform("windows")]
 public sealed class WasapiDuplex : IAudioDuplex
 {
-    private const int PlaybackBuffer = 45;
+    internal const int PlaybackBuffer = 45;
     private const int SampleRate = ModemProfile.SampleRate;
     private readonly MMDevice captureDevice;
     private readonly MMDevice renderDevice;
@@ -24,6 +24,7 @@ public sealed class WasapiDuplex : IAudioDuplex
         SingleWriter = true,
     });
     private readonly Task reader;
+    private WasapiOutputMonitor? monitor;
     private int disposed;
     private int failed;
 
@@ -106,9 +107,15 @@ public sealed class WasapiDuplex : IAudioDuplex
     {
         if (Volatile.Read(ref disposed) != 0 || Volatile.Read(ref failed) != 0)
             throw new IOException("所选输出设备已不可用。");
-        await provider.PlayAsync(waveform, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        Task playing = provider.PlayAsync(waveform, cancellationToken);
+        if (!playing.IsFaulted)
+            Volatile.Read(ref monitor)?.Enqueue(waveform, cancellationToken);
+        await playing.ConfigureAwait(false);
         await Task.Delay(PlaybackBuffer + 18, cancellationToken).ConfigureAwait(false);
     }
+
+    internal void SetMonitor(WasapiOutputMonitor? output) => Volatile.Write(ref monitor, output);
 
     public async ValueTask DisposeAsync()
     {
@@ -205,7 +212,7 @@ public sealed class WasapiDuplex : IAudioDuplex
         Faulted?.Invoke(exception);
     }
 
-    private sealed class RenderProvider(PcmFormat format, SpectrumMeter meter) : IWaveProvider
+    internal sealed class RenderProvider(PcmFormat format, SpectrumMeter? meter = null) : IWaveProvider
     {
         private readonly object gate = new();
         private float[]? playback;
@@ -261,7 +268,7 @@ public sealed class WasapiDuplex : IAudioDuplex
                     int first = (int)((long)position * SampleRate / WaveFormat.SampleRate);
                     position += written;
                     int last = Math.Min(original.Length, (int)((long)position * SampleRate / WaveFormat.SampleRate));
-                    meter.Push(original.Span[first..last]);
+                    meter?.Push(original.Span[first..last]);
                     if (position == playback.Length)
                     {
                         completion!.TrySetResult();
@@ -270,7 +277,7 @@ public sealed class WasapiDuplex : IAudioDuplex
                 }
             }
 
-            if (written < frames)
+            if (meter is not null && written < frames)
             {
                 Span<float> zeros = stackalloc float[Math.Min(SpectrumMeter.WindowSize,
                     (int)((long)(frames - written) * SampleRate / WaveFormat.SampleRate))];
