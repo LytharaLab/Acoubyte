@@ -8,6 +8,76 @@ namespace Acoubyte.Tests;
 [Collection("Signed session timing")]
 public sealed class SignedSessionTests
 {
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task FileTransferRequiresBothPeersAndArchivesOriginalBytes(bool callerFiles, bool answererFiles)
+    {
+        DirectoryInfo folder = Directory.CreateTempSubdirectory("Acoubyte-file-session-");
+        try
+        {
+            var clock = new SimulatedAudio.Clock(8);
+            await using var wireA = new SimulatedAudio(clock);
+            await using var wireB = new SimulatedAudio(clock);
+            wireA.Connect(wireB);
+            wireB.Connect(wireA);
+            string rootA = Path.Combine(folder.FullName, "A");
+            string rootB = Path.Combine(folder.FullName, "B");
+            using var storeA = new MessageStore(rootA);
+            using var storeB = new MessageStore(rootB);
+            var archiveA = new ConversationArchive(rootA);
+            var archiveB = new ConversationArchive(rootB);
+            await using var a = new AcousticSession(wireA, storeA, clock, supportV34: false,
+                account: NewAccount(), archive: archiveA, supportFiles: callerFiles);
+            await using var b = new AcousticSession(wireB, storeB, clock, supportV34: false,
+                account: NewAccount(), archive: archiveB, supportFiles: answererFiles);
+            await b.SetListeningAsync(true, "", 0);
+            await a.DialAsync("", "", 0);
+            await Until(() => a.Status.Connected && b.Status.Connected, a, b);
+            Guid idA = a.Status.ConversationId!.Value;
+            Guid idB = b.Status.ConversationId!.Value;
+            bool supported = callerFiles && answererFiles;
+            Assert.Equal(supported, a.Status.SupportsFileTransfer);
+            Assert.Equal(supported, b.Status.SupportsFileTransfer);
+
+            byte[] content = [0, 255, 128, 13, 10, .. Enumerable.Range(0, 220).Select(i => (byte)i)];
+            using var source = new MemoryStream(content);
+            var attachment = await storeA.FromAttachmentAsync(source, "原文件.txt");
+            if (!supported)
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(() => a.QueueAsync(attachment, idA));
+                Assert.Empty(archiveA.Messages(idA).Items);
+                var text = await storeA.FromTextAsync("仍可发送文本");
+                await a.QueueAsync(text, idA);
+                await Until(() => a.Status.SendProgress is { State: MessageSendState.Delivered }, a, b);
+                Assert.Equal(text.Preview, archiveB.Read(Assert.Single(archiveB.Messages(idB).Items))!.Preview);
+                return;
+            }
+
+            using var empty = new MemoryStream();
+            var reply = await storeB.FromAttachmentAsync(empty, "LICENSE");
+            await a.QueueAsync(attachment, idA);
+            await b.QueueAsync(reply, idB);
+            await Until(() => a.Status.SendProgress is { State: MessageSendState.Delivered }
+                && b.Status.SendProgress is { State: MessageSendState.Delivered }, a, b);
+            Assert.Equal((long)content.Length, a.Status.SendProgress!.Value.ConfirmedBytes);
+            Assert.Equal(0, b.Status.SendProgress!.Value.ConfirmedBytes);
+            Assert.Empty(Directory.EnumerateFiles(Path.Combine(rootA, "conversations"), "*.tmp"));
+            var restarted = new ConversationArchive(rootB);
+            var saved = restarted.Read(Assert.Single(restarted.Messages(idB).Items.Where(item => !item.Outgoing)))!;
+            Assert.Equal(attachment.FileName, saved.FileName);
+            Assert.Equal(content, await File.ReadAllBytesAsync(saved.Path));
+            var emptyFile = archiveA.Read(Assert.Single(archiveA.Messages(idA).Items.Where(item => !item.Outgoing)))!;
+            Assert.Equal(reply.FileName, emptyFile.FileName);
+            Assert.Equal(0, emptyFile.ByteCount);
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void ProofBindsTheKeyToTheTranscriptAndTheRole()
     {

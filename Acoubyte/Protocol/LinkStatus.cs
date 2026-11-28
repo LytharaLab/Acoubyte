@@ -27,6 +27,12 @@ public sealed record LinkStatus(LinkStatus.Phase State, string Detail, byte Tran
     public Guid? ConversationId { get; init; }
 
     public MessageSendProgress? SendProgress { get; init; }
+
+    public bool SupportsFileTransfer { get; init; }
+
+    public bool BurstMode { get; init; }
+
+    public bool FullDuplex { get; init; }
 }
 
 public readonly record struct MessageSendProgress(Guid MessageId, long ConfirmedBytes, long TotalBytes,

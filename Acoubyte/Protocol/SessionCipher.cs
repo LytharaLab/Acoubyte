@@ -7,6 +7,7 @@ internal sealed class SessionCipher : IDisposable
 {
     private const int HeaderSize = 17;
     private const int TagSize = 16;
+    public const int PacketOverhead = HeaderSize + TagSize;
     private readonly AesGcm tx;
     private readonly AesGcm rx;
     private readonly bool caller;

@@ -5,19 +5,23 @@ namespace Acoubyte.Protocol;
 
 internal sealed class TextTransfer(MessageStore store) : IDisposable
 {
-    private const int ChunkHeader = 9;
+    public const int ChunkHeader = 9;
     private const byte Start = 1;
     private const byte End = 2;
     private const byte Abort = 4;
+    private const byte Attachment = 8;
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private readonly Queue<MessageStore.TextMessage> pending = new();
     private FileStream? outgoing;
+    private ReadOnlyMemory<byte> outgoingHeader;
     private FileStream? incoming;
+    private AttachmentHeader? incomingHeader;
     private Decoder? decoder;
     private Guid incomingId;
     private ulong sent;
     private ulong received;
     private byte[]? unconfirmed;
+    private int unconfirmedBodyBytes;
     private long confirmedBytes;
     private MessageSendProgress? lastCompleted;
     private bool cancelRequested;
@@ -34,7 +38,11 @@ internal sealed class TextTransfer(MessageStore store) : IDisposable
 
     public int Queued => pending.Count;
 
+    public bool AwaitingAcknowledgment => unconfirmed is not null;
+
     public bool SupportsCancellation { get; set; }
+
+    public bool SupportsFiles { get; set; }
 
     public MessageSendProgress? SendProgress => pending.TryPeek(out var message)
         ? new MessageSendProgress(message.Id, confirmedBytes, message.ByteCount,
@@ -69,19 +77,31 @@ internal sealed class TextTransfer(MessageStore store) : IDisposable
         if (cancelRequested)
         {
             unconfirmed = new byte[ChunkHeader];
+            unconfirmedBodyBytes = 0;
             BinaryPrimitives.WriteUInt64LittleEndian(unconfirmed, checked(++sent));
             unconfirmed[8] = Abort;
             return unconfirmed;
         }
 
-        outgoing ??= File.OpenRead(pending.Peek().Path);
-        bool start = outgoing.Position == 0;
-        int count = (int)Math.Min(outgoing.Length - outgoing.Position, capacity);
-        unconfirmed = new byte[ChunkHeader + count];
-        outgoing.ReadExactly(unconfirmed.AsSpan(ChunkHeader));
-        bool end = outgoing.Position == outgoing.Length;
+        bool start = outgoing is null;
+        var message = pending.Peek();
+        if (start)
+        {
+            outgoing = File.OpenRead(message.Path);
+            if (message.FileName is { } fileName)
+                outgoingHeader = AttachmentHeader.Encode(fileName, outgoing.Length);
+        }
+
+        int headerBytes = Math.Min(capacity, outgoingHeader.Length);
+        unconfirmedBodyBytes = (int)Math.Min(outgoing!.Length - outgoing.Position, capacity - headerBytes);
+        unconfirmed = new byte[ChunkHeader + headerBytes + unconfirmedBodyBytes];
+        outgoingHeader.Span[..headerBytes].CopyTo(unconfirmed.AsSpan(ChunkHeader));
+        outgoingHeader = outgoingHeader[headerBytes..];
+        outgoing.ReadExactly(unconfirmed.AsSpan(ChunkHeader + headerBytes));
+        bool end = outgoingHeader.IsEmpty && outgoing.Position == outgoing.Length;
         BinaryPrimitives.WriteUInt64LittleEndian(unconfirmed, checked(++sent));
-        unconfirmed[8] = (byte)((start ? Start : 0) | (end ? End : 0));
+        unconfirmed[8] = (byte)((start ? Start : 0) | (end ? End : 0)
+            | (start && message.FileName is not null ? Attachment : 0));
         return unconfirmed;
     }
 
@@ -92,7 +112,7 @@ internal sealed class TextTransfer(MessageStore store) : IDisposable
 
         byte[] chunk = unconfirmed;
         unconfirmed = null;
-        int payload = chunk.Length - ChunkHeader;
+        int payload = unconfirmedBodyBytes;
         confirmedBytes += payload;
         if (chunk[8] == Abort)
             Complete(MessageSendState.Cancelled);
@@ -106,19 +126,25 @@ internal sealed class TextTransfer(MessageStore store) : IDisposable
     {
         if (chunk.Length == 0)
             return 0;
-        if (chunk.Length < ChunkHeader || chunk[8] > Abort
-            || (chunk[8] == Abort && (!SupportsCancellation || chunk.Length != ChunkHeader)))
-            throw new InvalidDataException("对端发来了无效文本分片。");
+        if (chunk.Length < ChunkHeader)
+            throw new InvalidDataException("对端发来了无效消息分片。");
+
+        byte flags = chunk[8];
+        bool attachment = flags is (Start | Attachment) or (Start | End | Attachment);
+        if (flags > (Start | End)
+            && !(attachment && SupportsFiles)
+            && !(flags == Abort && SupportsCancellation && chunk.Length == ChunkHeader))
+            throw new InvalidDataException("对端发来了无效消息分片。");
 
         ulong sequence = BinaryPrimitives.ReadUInt64LittleEndian(chunk);
         if (sequence <= received)
             return 0;
-        bool start = (chunk[8] & Start) != 0;
-        bool end = (chunk[8] & End) != 0;
+        bool start = (flags & Start) != 0;
+        bool end = (flags & End) != 0;
         if (sequence != checked(received + 1) || start != (incoming is null))
-            throw new InvalidDataException("对端文本分片顺序不一致，无法继续传输。");
+            throw new InvalidDataException("对端消息分片顺序不一致，无法继续传输。");
 
-        if (chunk[8] == Abort)
+        if (flags == Abort)
         {
             DiscardIncoming();
             received = sequence;
@@ -128,23 +154,39 @@ internal sealed class TextTransfer(MessageStore store) : IDisposable
         if (start)
         {
             incomingId = Guid.NewGuid();
-            incoming = new FileStream(store.NewPath(incomingId), FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            decoder = Utf8.GetDecoder();
+            incoming = new FileStream(store.NewPath(incomingId, attachment), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            if (attachment)
+                incomingHeader = new AttachmentHeader();
+            else
+                decoder = Utf8.GetDecoder();
         }
 
-        Span<char> verified = stackalloc char[chunk.Length - ChunkHeader + 2];
-        decoder!.GetChars(chunk[ChunkHeader..], verified, flush: end);
-        incoming!.Write(chunk[ChunkHeader..]);
-        received = sequence;
+        ReadOnlySpan<byte> payload = chunk[ChunkHeader..];
+        if (incomingHeader is { } header)
+        {
+            payload = header.Read(payload);
+            if (header.FileName is null ? end : !MatchesLength(header, incoming!.Position, payload.Length, end))
+                throw new InvalidDataException("收到的文件大小与对端声明不符。");
+        }
+        else
+        {
+            Span<char> verified = stackalloc char[payload.Length + 2];
+            decoder!.GetChars(payload, verified, flush: end);
+        }
+
+        incoming!.Write(payload);
         if (end)
         {
             incoming.Dispose();
             incoming = null;
             decoder = null;
-            Arrived?.Invoke(store.Finish(incomingId, false));
+            string? fileName = incomingHeader?.FileName;
+            incomingHeader = null;
+            Arrived?.Invoke(fileName is null ? store.Finish(incomingId, false) : store.FinishAttachment(incomingId, fileName));
         }
 
-        return chunk.Length - ChunkHeader;
+        received = sequence;
+        return payload.Length;
     }
 
     public void Dispose()
@@ -160,6 +202,7 @@ internal sealed class TextTransfer(MessageStore store) : IDisposable
     {
         outgoing?.Dispose();
         outgoing = null;
+        outgoingHeader = default;
         var message = pending.Dequeue();
         lastCompleted = new MessageSendProgress(message.Id, confirmedBytes, message.ByteCount, state, false);
         confirmedBytes = 0;
@@ -177,6 +220,13 @@ internal sealed class TextTransfer(MessageStore store) : IDisposable
         incoming.Dispose();
         incoming = null;
         decoder = null;
-        File.Delete(store.NewPath(incomingId));
+        File.Delete(store.NewPath(incomingId, incomingHeader is not null));
+        incomingHeader = null;
+    }
+
+    private static bool MatchesLength(AttachmentHeader header, long position, int bytes, bool end)
+    {
+        long remaining = header.FileLength - position;
+        return bytes <= remaining && end == (bytes == remaining);
     }
 }

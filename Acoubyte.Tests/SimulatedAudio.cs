@@ -10,6 +10,7 @@ internal sealed class SimulatedAudio(SimulatedAudio.Clock clock) : IAudioDuplex
     private readonly object capture = new();
     private long airSamples;
     private int bursts;
+    private int playingSamples;
 
     public event Action<ReadOnlyMemory<float>>? Input;
 
@@ -23,6 +24,8 @@ internal sealed class SimulatedAudio(SimulatedAudio.Clock clock) : IAudioDuplex
 
     public int Bursts => Volatile.Read(ref bursts);
 
+    public int PlayingSamples => Volatile.Read(ref playingSamples);
+
     public void Connect(params SimulatedAudio[] targets) => recipients.AddRange(targets);
 
     public void ReportFault(Exception exception) => Faulted?.Invoke(exception);
@@ -31,17 +34,25 @@ internal sealed class SimulatedAudio(SimulatedAudio.Clock clock) : IAudioDuplex
     {
         Interlocked.Add(ref airSamples, waveform.Length);
         Interlocked.Increment(ref bursts);
-        float[]? heard = Path(waveform);
-        Task<float[]>? encoded = heard is not null && Codec is { } run ? run(heard) : null;
-        double seconds = (double)waveform.Length / ModemProfile.SampleRate;
-        await Task.Delay(TimeSpan.FromSeconds(seconds), clock, cancellationToken);
-        if (encoded is not null)
-            heard = await encoded;
-        if (heard is null)
-            return;
+        Volatile.Write(ref playingSamples, waveform.Length);
+        try
+        {
+            float[]? heard = Path(waveform);
+            Task<float[]>? encoded = heard is not null && Codec is { } run ? run(heard) : null;
+            double seconds = (double)waveform.Length / ModemProfile.SampleRate;
+            await Task.Delay(TimeSpan.FromSeconds(seconds), clock, cancellationToken);
+            if (encoded is not null)
+                heard = await encoded;
+            if (heard is null)
+                return;
 
-        foreach (SimulatedAudio recipient in recipients)
-            recipient.Deliver(heard);
+            foreach (SimulatedAudio recipient in recipients)
+                recipient.Deliver(heard);
+        }
+        finally
+        {
+            Volatile.Write(ref playingSamples, 0);
+        }
     }
 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;

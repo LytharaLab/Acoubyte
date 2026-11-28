@@ -15,9 +15,11 @@ public sealed class ProfileStoreTests
         {
             var first = new ProfileStore(folder.FullName);
             Assert.Equal(Guid.Empty, first.List().Active);
-            Assert.False(first.Load(Guid.Empty).MonitorOutput);
+            var defaults = first.Load(Guid.Empty);
+            Assert.False(defaults.MonitorOutput);
+            Assert.True(defaults.FullDuplex);
             var settings = new ProfileStore.Settings("capture", true, "render", true, true, "monitor",
-                "Acoubyte-test-inbound", "Acoubyte-test-outbound", new string('A', 64), MonitorInput: true);
+                "Acoubyte-test-inbound", "Acoubyte-test-outbound", new string('A', 64), MonitorInput: true, FullDuplex: false);
             var saved = first.Save(null, "线路 B", settings);
             Assert.Throws<ArgumentException>(() => first.Save(null, "线路 b", settings));
 
@@ -31,6 +33,30 @@ public sealed class ProfileStoreTests
             Assert.Equal(Guid.Empty, first.List().Active);
             second.Delete(saved.Id);
             Assert.Single(first.List().Profiles);
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ProfilesWithoutADuplexPreferenceUseTheNewDefault()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        DirectoryInfo folder = Directory.CreateTempSubdirectory("Acoubyte-profiles-");
+        try
+        {
+            LocalFiles.Write(Path.Combine(folder.FullName, "profiles.v1.json"), new
+            {
+                Active = Guid.Empty,
+                Entries = new[] { new { Id = Guid.Empty, Name = "默认", Settings = new { MonitorInput = true } } },
+            });
+
+            var settings = new ProfileStore(folder.FullName).Load(Guid.Empty);
+            Assert.True(settings.FullDuplex);
+            Assert.True(settings.MonitorInput);
         }
         finally
         {

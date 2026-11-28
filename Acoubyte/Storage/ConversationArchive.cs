@@ -33,6 +33,8 @@ internal sealed class ConversationArchive
 
         public Guid Source { get; init; }
 
+        public string? FileName { get; init; }
+
         public string Status(bool live) => Delivery == "待确认" && !live ? "发送未完成" : Delivery;
     }
 
@@ -92,7 +94,7 @@ internal sealed class ConversationArchive
             : "AND (timestamp, sequence) < ($time, $sequence)";
         string order = newer ? "timestamp, sequence" : "timestamp DESC, sequence DESC";
         using var command = Command(connection, null, $"""
-            SELECT sequence, source, id, timestamp, outgoing, delivery FROM messages
+            SELECT sequence, source, id, timestamp, outgoing, delivery, file_name FROM messages
             WHERE owner = $owner {filter} ORDER BY {order} LIMIT $limit
             """, ("$owner", Id(id)), ("$time", boundary?.Timestamp.UtcTicks), ("$sequence", boundary?.Sequence),
             ("$limit", limit + 1));
@@ -110,20 +112,43 @@ internal sealed class ConversationArchive
     {
         using var connection = Open();
         using var command = Command(connection, null, """
-            SELECT sequence, source, id, timestamp, outgoing, delivery FROM messages WHERE source = $source AND id = $id
+            SELECT sequence, source, id, timestamp, outgoing, delivery, file_name FROM messages WHERE source = $source AND id = $id
             """, ("$source", Id(id)), ("$id", Id(messageId)));
         using var reader = command.ExecuteReader();
         return reader.Read() ? ReadMessage(reader) : null;
     }
 
-    public void Append(Guid id, MessageStore.TextMessage message, string delivery) => Write(connection =>
+    // Copy large outgoing bodies before submitting work to the audio session's worker.
+    public async Task<string> StageAttachmentAsync(string sourcePath, CancellationToken cancellationToken)
+    {
+        string path = Path.Combine(directory, $".attachment-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            await using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, true);
+            await using var target = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true);
+            await source.CopyToAsync(target, cancellationToken).ConfigureAwait(false);
+            target.Flush(flushToDisk: true);
+            return path;
+        }
+        catch
+        {
+            File.Delete(path);
+            throw;
+        }
+    }
+
+    public void Append(Guid id, MessageStore.TextMessage message, string delivery, string? stagedAttachment = null) => Write(connection =>
     {
         using var transaction = connection.BeginTransaction();
         if (InsertMessage(connection, transaction, Id(id),
-            new Message(message.Id, DateTimeOffset.UtcNow, message.Outgoing, delivery)) != 1)
+            new Message(message.Id, DateTimeOffset.UtcNow, message.Outgoing, delivery) { FileName = message.FileName }) != 1)
             throw new InvalidOperationException("此会话已被删除或合并。");
-        string body = Body(Id(id), Id(message.Id));
-        if (message.Outgoing)
+        string body = Body(Id(id), Id(message.Id), message.FileName is not null);
+        if (stagedAttachment is not null)
+        {
+            File.Move(stagedAttachment, body);
+        }
+        else if (message.Outgoing)
         {
             LocalFiles.Write(body, target =>
             {
@@ -216,7 +241,9 @@ internal sealed class ConversationArchive
         using var transaction = connection.BeginTransaction();
         Find(connection, transaction, id);
         Execute(connection, transaction, """
-            INSERT OR IGNORE INTO purge SELECT owner, source, id || '.txt' FROM messages WHERE owner = $id;
+            INSERT OR IGNORE INTO purge
+                SELECT owner, source, id || CASE WHEN file_name IS NULL THEN '.txt' ELSE '.bin' END
+                FROM messages WHERE owner = $id;
             INSERT OR IGNORE INTO purge SELECT owner, id, 'messages.v1.json' FROM sessions WHERE owner = $id;
             DELETE FROM messages WHERE owner = $id;
             """, ("$id", Id(id)));
@@ -245,7 +272,8 @@ internal sealed class ConversationArchive
     {
         try
         {
-            return MessageStore.Read(Body(Id(message.Source), Id(message.Id)), message.Id, message.Outgoing);
+            return MessageStore.Read(Body(Id(message.Source), Id(message.Id), message.FileName is not null),
+                message.Id, message.Outgoing, message.FileName);
         }
         catch (IOException exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -290,7 +318,8 @@ internal sealed class ConversationArchive
         Directory.CreateDirectory(directory);
         using var connection = OpenDatabase();
         using var version = Command(connection, null, "PRAGMA user_version");
-        if (Convert.ToInt32(version.ExecuteScalar()) == 0)
+        int schema = Convert.ToInt32(version.ExecuteScalar());
+        if (schema == 0)
         {
             using var transaction = connection.BeginTransaction();
             Execute(connection, transaction, """
@@ -303,7 +332,8 @@ internal sealed class ConversationArchive
                 CREATE INDEX sessions_by_owner ON sessions(owner);
                 CREATE TABLE messages (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, source TEXT NOT NULL, id TEXT NOT NULL,
-                    timestamp INTEGER NOT NULL, outgoing INTEGER NOT NULL, delivery TEXT NOT NULL, UNIQUE(source, id)
+                    timestamp INTEGER NOT NULL, outgoing INTEGER NOT NULL, delivery TEXT NOT NULL, file_name TEXT,
+                    UNIQUE(source, id)
                 );
                 CREATE INDEX messages_by_date ON messages(owner, timestamp, sequence);
                 CREATE TABLE purge (
@@ -311,7 +341,13 @@ internal sealed class ConversationArchive
                 );
                 """);
             ImportLegacy(connection, transaction);
-            Execute(connection, transaction, "PRAGMA user_version = 1");
+            Execute(connection, transaction, "PRAGMA user_version = 2");
+            transaction.Commit();
+        }
+        else if (schema == 1)
+        {
+            using var transaction = connection.BeginTransaction();
+            Execute(connection, transaction, "ALTER TABLE messages ADD COLUMN file_name TEXT; PRAGMA user_version = 2");
             transaction.Commit();
         }
 
@@ -383,7 +419,11 @@ internal sealed class ConversationArchive
                     else if (item.File == "messages.v1.json")
                         File.Delete(Path.Combine(folder, item.File));
                     else
-                        File.Delete(Path.Combine(folder, Id(ParseId(Path.GetFileNameWithoutExtension(item.File))) + ".txt"));
+                    {
+                        string extension = Path.GetExtension(item.File);
+                        if (extension is ".txt" or ".bin")
+                            File.Delete(Path.Combine(folder, Id(ParseId(Path.GetFileNameWithoutExtension(item.File))) + extension));
+                    }
                 }
 
                 Execute(connection, transaction, "DELETE FROM purge WHERE owner = $owner AND source = $source AND file = $file",
@@ -477,16 +517,17 @@ internal sealed class ConversationArchive
 
     private static int InsertMessage(SqliteConnection connection, SqliteTransaction transaction, string source, Message message) =>
         Execute(connection, transaction, """
-            INSERT INTO messages (owner, source, id, timestamp, outgoing, delivery)
-            SELECT id, id, $id, $time, $outgoing, $delivery FROM sessions WHERE id = $source AND owner = id
+            INSERT INTO messages (owner, source, id, timestamp, outgoing, delivery, file_name)
+            SELECT id, id, $id, $time, $outgoing, $delivery, $file FROM sessions WHERE id = $source AND owner = id
             """, ("$source", source), ("$id", Id(message.Id)), ("$time", message.Timestamp.UtcTicks),
-            ("$outgoing", message.Outgoing), ("$delivery", message.Delivery));
+            ("$outgoing", message.Outgoing), ("$delivery", message.Delivery), ("$file", message.FileName));
 
     private static Message ReadMessage(SqliteDataReader reader) =>
         new(ParseId(reader.GetString(2)), Timestamp(reader.GetInt64(3)), reader.GetBoolean(4), reader.GetString(5))
         {
             Sequence = reader.GetInt64(0),
             Source = ParseId(reader.GetString(1)),
+            FileName = reader.IsDBNull(6) ? null : reader.GetString(6),
         };
 
     private static Page<T> Limit<T>(List<T> items, int limit)
@@ -523,5 +564,6 @@ internal sealed class ConversationArchive
 
     private string LiveLock(string id) => Path.Combine(directory, id, ".live");
 
-    private string Body(string source, string message) => Path.Combine(directory, source, message + ".txt");
+    private string Body(string source, string message, bool attachment) =>
+        Path.Combine(directory, source, message + (attachment ? ".bin" : ".txt"));
 }

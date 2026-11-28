@@ -24,7 +24,7 @@ public sealed partial class MainWindow : Window
     private static readonly FilePickerFileType PlainText = new("文本文件") { Patterns = ["*.txt", "*.md", "*.csv", "*.log"] };
     private readonly ObservableCollection<ChatEntry> conversation = [];
     private readonly Dictionary<long, ChatEntry> byId = [];
-    private readonly MessageStore store = new();
+    private readonly MessageStore store = new(LocalFiles.Root);
     private readonly DispatcherTimer spectrumTimer = new() { Interval = TimeSpan.FromMilliseconds(60) };
     private readonly CancellationTokenSource lifetime = new();
 
@@ -43,6 +43,7 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        DuplexEnabled.IsChecked = settings.FullDuplex;
         OutputPlot.Accent = Color.Parse("#B0B5FF");
         Conversation.ItemsSource = conversation;
         spectrumTimer.Tick += UpdateSpectra;
@@ -53,6 +54,14 @@ public sealed partial class MainWindow : Window
     private bool HaveDevices => InputDevice.SelectedItem is WasapiDuplex.Endpoint && OutputDevice.SelectedItem is WasapiDuplex.Endpoint;
 
     private byte ModeCeiling => ModeBox.SelectedIndex == 1 ? (byte)0 : (byte)(ModemProfile.All.Count - 1);
+
+    private bool FullDuplexRequested()
+    {
+        if (DuplexEnabled.IsChecked != true)
+            return false;
+        return !(InputDevice.SelectedItem is WasapiDuplex.Endpoint { Loopback: true } input
+            && OutputDevice.SelectedItem is WasapiDuplex.Endpoint output && input.Id == output.Id);
+    }
 
     private async void WindowOpened(object? sender, EventArgs args)
     {
@@ -129,9 +138,10 @@ public sealed partial class MainWindow : Window
 
     private async void ListenClicked(object? sender, RoutedEventArgs args) => await OperateAsync(async () =>
     {
-        await OpenAudioAsync();
         bool next = !listening;
-        await link!.SetListeningAsync(next, InboundPassword.Text ?? string.Empty, ModeCeiling);
+        bool fullDuplex = next && FullDuplexRequested();
+        await OpenAudioAsync();
+        await link!.SetListeningAsync(next, InboundPassword.Text ?? string.Empty, ModeCeiling, fullDuplex);
         listening = next;
         ApplyState(link.Status);
     });
@@ -146,8 +156,10 @@ public sealed partial class MainWindow : Window
         }
 
         string? expected = ExpectedFingerprint();
+        bool fullDuplex = FullDuplexRequested();
         await OpenAudioAsync();
-        await link!.DialAsync(InboundPassword.Text ?? string.Empty, OutboundPassword.Text ?? string.Empty, ModeCeiling, expected);
+        await link!.DialAsync(InboundPassword.Text ?? string.Empty, OutboundPassword.Text ?? string.Empty, ModeCeiling,
+            expected, fullDuplex);
         ApplyState(link.Status);
     });
 
@@ -276,18 +288,24 @@ public sealed partial class MainWindow : Window
         });
     }
 
-    private async void FileClicked(object? sender, RoutedEventArgs args) => await ImportAsync(async token =>
+    private async void FileClicked(object? sender, RoutedEventArgs args) =>
+        await SendFileAsync(asText: !state.SupportsFileTransfer);
+
+    private async void SendTextFileClicked(object? sender, RoutedEventArgs args) => await SendFileAsync(asText: true);
+
+    private Task SendFileAsync(bool asText) => ImportAsync(async token =>
     {
         IReadOnlyList<IStorageFile> files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = "选择要发送的文本文件",
-            FileTypeFilter = [PlainText, FilePickerFileTypes.All],
+            Title = asText ? "选择要作为消息发送的文本文件" : "选择要发送的文件",
+            FileTypeFilter = asText ? [PlainText, FilePickerFileTypes.All] : [FilePickerFileTypes.All],
         });
         if (files.Count == 0)
             return (null, null);
         using IStorageFile file = files[0];
         await using Stream stream = await file.OpenReadAsync();
-        return (await store.FromFileAsync(stream, token), null);
+        var message = asText ? await store.FromFileAsync(stream, token) : await store.FromAttachmentAsync(stream, file.Name, token);
+        return (message, null);
     });
 
     private async Task ImportAsync(Func<CancellationToken, Task<(MessageStore.TextMessage? Message, string? Draft)>> import)
@@ -305,8 +323,8 @@ public sealed partial class MainWindow : Window
             if (prepared is null)
                 return;
             if (link != current || current.Status.ConversationId != destination.Id)
-                throw new IOException("音频连接已经结束，文本未发送。");
-            await current.QueueAsync(prepared, destination.Id);
+                throw new IOException("音频连接已经结束，消息未发送。");
+            await current.QueueAsync(prepared, destination.Id, lifetime.Token);
             prepared = null;
             if (draft is not null)
             {
@@ -332,7 +350,7 @@ public sealed partial class MainWindow : Window
 
     private async void CopyClicked(object? sender, RoutedEventArgs args)
     {
-        if (sender is Button { DataContext: ChatEntry entry } && Clipboard is not null)
+        if (sender is Button { DataContext: ChatEntry { CanCopy: true } entry } && Clipboard is not null)
         {
             try
             {
@@ -351,12 +369,15 @@ public sealed partial class MainWindow : Window
             return;
         try
         {
+            string? fileName = entry.Message.FileName;
+            if (fileName is not null)
+                AttachmentHeader.ValidateName(fileName);
             using IStorageFile? destination = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
-                Title = "保存完整消息",
-                SuggestedFileName = $"Acoubyte-{DateTime.Now:yyyyMMdd-HHmmss}.txt",
-                DefaultExtension = "txt",
-                FileTypeChoices = [PlainText],
+                Title = fileName is null ? "保存完整消息" : "保存文件",
+                SuggestedFileName = fileName ?? $"Acoubyte-{DateTime.Now:yyyyMMdd-HHmmss}.txt",
+                DefaultExtension = fileName is null ? "txt" : null,
+                FileTypeChoices = fileName is null ? [PlainText] : [FilePickerFileTypes.All],
             });
             if (destination is null)
                 return;
@@ -415,13 +436,15 @@ public sealed partial class MainWindow : Window
         StateBadge.Text = label;
         StateLight.Fill = state.Error is not null ? Danger : state.State is Phase.Listening or Phase.Online ? Mint : state.Busy ? Caution : Quiet;
         LinkTitle.Text = state.State == Phase.Idle ? "音频通道待命" : label;
-        LinkDescription.Text = state.Detail;
+        LinkDescription.Text = state.State != Phase.Online ? state.Detail : state.FullDuplex
+            ? "全双工 · 可同时收发"
+            : state.BurstMode ? "轮转收发 · 高档位合并确认" : "轮转收发 · 兼容模式";
         TxRate.Text = Rate(state.TransmitBitsPerSecond);
         RxRate.Text = Rate(state.ReceiveBitsPerSecond);
         TxProfile.Text = state.Connected ? Profile(state.TransmitProfile) : "—";
         RxProfile.Text = state.Connected ? Profile(state.ReceiveProfile) : "—";
-        ToolTip.SetTip(TxProfile, state.TransmitCarrierHz > 0 ? $"发送载波 {state.TransmitCarrierHz} Hz" : null);
-        ToolTip.SetTip(RxProfile, state.ReceiveCarrierHz > 0 ? $"接收载波 {state.ReceiveCarrierHz} Hz" : null);
+        ToolTip.SetTip(TxProfile, state.Connected ? ProfileTip(state.TransmitCarrierHz) : null);
+        ToolTip.SetTip(RxProfile, state.Connected ? ProfileTip(state.ReceiveCarrierHz) : null);
         Interference.Text = state.Impairment is { } noise ? $"{100 * noise:0.0}%" : "—";
         InterferenceBar.Value = 100 * (state.Impairment ?? 0);
         InterferenceBar.Foreground = state.Impairment > 0.25 ? Caution : Mint;
@@ -441,6 +464,7 @@ public sealed partial class MainWindow : Window
         RefreshButton.IsEnabled = canChange;
         InboundPassword.IsEnabled = canChange;
         ModeBox.IsEnabled = canChange;
+        DuplexEnabled.IsEnabled = canChange;
         OutboundPassword.IsEnabled = available && !state.Busy;
         ExpectedPeer.IsEnabled = available && !state.Busy && selectedConversation is null;
         ListenButton.Content = listening ? "停止监听" : "开始监听";
@@ -466,7 +490,8 @@ public sealed partial class MainWindow : Window
         Composer.IsEnabled = online;
         SendButton.IsEnabled = online && !importing && !string.IsNullOrEmpty(Composer.Text);
         FileButton.IsEnabled = online && !importing;
-        FileButton.Content = importing ? "正在处理…" : "发送文本文件";
+        FileButton.Content = importing ? "正在处理…" : online && !state.SupportsFileTransfer ? "发送文本文件" : "发送文件";
+        ToolTip.SetTip(FileButton, online && !state.SupportsFileTransfer ? "对端版本仅支持文本消息" : null);
     }
 
     private void UpdateSpectra(object? sender, EventArgs args)
@@ -523,4 +548,7 @@ public sealed partial class MainWindow : Window
         ModemProfile profile = ModemProfile.All[mode];
         return $"{profile.Name} · {Rate(profile.CodedBitsPerSecond)}";
     }
+
+    private static string ProfileTip(int carrier) => carrier > 0
+        ? $"物理层档位上限 · 载波 {carrier} Hz" : "物理层档位上限";
 }

@@ -7,7 +7,7 @@ using Phase = Acoubyte.Protocol.LinkStatus.Phase;
 
 namespace Acoubyte.Protocol;
 
-public sealed class AcousticSession : IAsyncDisposable
+public sealed partial class AcousticSession : IAsyncDisposable
 {
     private const int Guard = 160;
     private const int SlotPadding = 360;
@@ -15,8 +15,8 @@ public sealed class AcousticSession : IAsyncDisposable
     private const int DiscoveryRounds = 2;
     private const int ResponseMargin = 1150;
     private const int PlaybackAllowance = 250;
-    private const int SecureOverhead = 33;
-    private const int ExchangeOverhead = 60;
+    private const int SecureOverhead = SessionCipher.PacketOverhead;
+    private const int ExchangeOverhead = SecureOverhead + Turn.Header + TextTransfer.ChunkHeader;
     private const int KeepAlive = 1400;
     private const int PeerSilence = 100_000;
     private const byte PasswordFlag = 1;
@@ -30,6 +30,8 @@ public sealed class AcousticSession : IAsyncDisposable
     private readonly bool supportV34;
     private readonly bool supportFixedTone;
     private readonly bool supportCancellation;
+    private readonly bool supportFiles;
+    private readonly bool supportBurst;
     private readonly SigningAccount? account;
     private readonly ConversationArchive? archive;
     private readonly long started;
@@ -106,7 +108,7 @@ public sealed class AcousticSession : IAsyncDisposable
 
     internal AcousticSession(IAudioDuplex audio, MessageStore store, TimeProvider? time, bool supportV34,
         bool supportFixedTone = true, SigningAccount? account = null, ConversationArchive? archive = null,
-        bool supportCancellation = true)
+        bool supportCancellation = true, bool supportFiles = true, bool supportBurst = true)
     {
         this.audio = audio;
         this.store = store;
@@ -114,6 +116,8 @@ public sealed class AcousticSession : IAsyncDisposable
         this.supportV34 = supportV34;
         this.supportFixedTone = supportV34 && supportFixedTone;
         this.supportCancellation = supportCancellation;
+        this.supportFiles = supportCancellation && supportFiles;
+        this.supportBurst = supportBurst;
         this.account = account;
         this.archive = archive;
         started = this.time.GetTimestamp();
@@ -146,21 +150,24 @@ public sealed class AcousticSession : IAsyncDisposable
 
     private byte AdvertisedCeiling => Enhanced ? localCeiling : Math.Min(localCeiling, ModemProfile.LegacyCeiling);
 
-    public Task SetListeningAsync(bool enabled, string password, byte maxProfile) => Submit(() =>
+    public Task SetListeningAsync(bool enabled, string password, byte maxProfile, bool allowFullDuplex = false) => Submit(() =>
     {
         if (step is not (Step.Idle or Step.Listening or Step.Linger))
             throw new InvalidOperationException("请等待当前音频会话结束。");
         SetOptions(password, maxProfile);
+        preferDuplex = allowFullDuplex;
         listen = enabled;
         Reset();
         return Task.CompletedTask;
     });
 
-    public Task DialAsync(string inboundPassword, string remotePassword, byte maxProfile, string? expectedFingerprint = null) => Submit(async () =>
+    public Task DialAsync(string inboundPassword, string remotePassword, byte maxProfile, string? expectedFingerprint = null,
+        bool allowFullDuplex = false) => Submit(async () =>
     {
         if (step is not (Step.Idle or Step.Listening or Step.Linger))
             throw new InvalidOperationException("当前已有音频会话。");
         SetOptions(inboundPassword, maxProfile);
+        preferDuplex = allowFullDuplex;
         Reset();
         expectedPeer = expectedFingerprint is null ? null : PeerProof.NormalizeFingerprint(expectedFingerprint);
         caller = true;
@@ -196,28 +203,59 @@ public sealed class AcousticSession : IAsyncDisposable
         }
     });
 
-    public Task QueueAsync(MessageStore.TextMessage message, Guid? destination = null) => Submit(() =>
-    {
-        if (step != Step.Active || phase != Phase.Online || (destination.HasValue && destination != conversationId))
-            throw new InvalidOperationException("请先建立音频连接。关闭期间暂停接收新消息。");
-        if (archive is not null && conversationId is { } id)
-        {
-            try
-            {
-                archive.Append(id, message, "待确认");
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-            {
-                throw new InvalidOperationException($"无法保存待发送消息。{exception.Message}", exception);
-            }
-        }
+    public Task QueueAsync(MessageStore.TextMessage message, Guid? destination = null) =>
+        QueueAsync(message, destination, CancellationToken.None);
 
-        transfer!.Enqueue(message);
-        MessageChanged?.Invoke(message, "待确认");
-        Publish();
-        WakeCaller();
-        return Task.CompletedTask;
-    });
+    public async Task QueueAsync(MessageStore.TextMessage message, Guid? destination, CancellationToken cancellationToken)
+    {
+        string? staged = null;
+        try
+        {
+            if (message.FileName is { } fileName)
+            {
+                AttachmentHeader.ValidateName(fileName);
+                LinkStatus snapshot = Status;
+                if (snapshot.State != Phase.Online || (destination.HasValue && destination != snapshot.ConversationId))
+                    throw new InvalidOperationException("请先建立音频连接。关闭期间暂停接收新消息。");
+                if (!snapshot.SupportsFileTransfer)
+                    throw new InvalidOperationException("对端版本仅支持文本消息，请更新后发送文件。");
+                destination ??= snapshot.ConversationId;
+                if (archive is not null && destination is not null)
+                    staged = await archive.StageAttachmentAsync(message.Path, cancellationToken).ConfigureAwait(false);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            await Submit(() =>
+            {
+                if (step != Step.Active || phase != Phase.Online || (destination.HasValue && destination != conversationId))
+                    throw new InvalidOperationException("请先建立音频连接。关闭期间暂停接收新消息。");
+                if (message.FileName is not null && !transfer!.SupportsFiles)
+                    throw new InvalidOperationException("对端版本仅支持文本消息，请更新后发送文件。");
+                if (archive is not null && conversationId is { } id)
+                {
+                    try
+                    {
+                        archive.Append(id, message, "待确认", staged);
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    {
+                        throw new InvalidOperationException($"无法保存待发送消息。{exception.Message}", exception);
+                    }
+                }
+
+                transfer!.Enqueue(message);
+                MessageChanged?.Invoke(message, "待确认");
+                Publish();
+                WakeCaller();
+                return Task.CompletedTask;
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (staged is not null)
+                File.Delete(staged);
+        }
+    }
 
     public Task CancelSendAsync(Guid messageId) => Submit(() =>
     {
@@ -240,6 +278,7 @@ public sealed class AcousticSession : IAsyncDisposable
         await stop.CancelAsync().ConfigureAwait(false);
         jobs.Writer.TryComplete();
         await worker.ConfigureAwait(false);
+        await FinishDuplexPlaybackAsync().ConfigureAwait(false);
         stop.Dispose();
     }
 
@@ -353,6 +392,9 @@ public sealed class AcousticSession : IAsyncDisposable
 
                 retries++;
                 await SendHandshakeAsync().ConfigureAwait(false);
+                break;
+            case Step.Active or Step.Linger when duplexStarted:
+                await TickDuplexAsync(now).ConfigureAwait(false);
                 break;
             case Step.FirstPoll or Step.Active when caller && now >= due:
                 await PollAsync().ConfigureAwait(false);
@@ -635,13 +677,18 @@ public sealed class AcousticSession : IAsyncDisposable
                 }
 
                 break;
-            case Wire.Kind.Poll when !caller && step is Step.AwaitFirst or Step.Active or Step.Linger:
-                if (Turn.Read(body) is { } poll && txModes.Has(poll.ReplyProfile) && IsDataFrame(frame))
+            case Wire.Kind.Poll or Wire.Kind.PollPart when !caller && !duplexStarted && step is Step.AwaitFirst or Step.Active or Step.Linger:
+                if (ReadTurn(body, kind == Wire.Kind.PollPart, frame) is { } poll && txModes.Has(poll.ReplyProfile)
+                    && (!fullDuplex || poll.Number == 1))
                     await AnswerPollAsync(poll, frame.Profile).ConfigureAwait(false);
                 break;
-            case Wire.Kind.Reply when caller && step is Step.FirstPoll or Step.Active:
-                if (Turn.Read(body) is { } reply && IsDataFrame(frame) && reply.Number == pendingTurn?.Number)
+            case Wire.Kind.Reply or Wire.Kind.ReplyPart when caller && !duplexStarted && step is Step.FirstPoll or Step.Active:
+                if (ReadTurn(body, kind == Wire.Kind.ReplyPart, frame) is { } reply && reply.Number == pendingTurn?.Number)
                     AnswerReceived(reply, frame.Profile);
+                break;
+            case Wire.Kind.Duplex or Wire.Kind.DuplexPart when fullDuplex && step is Step.Active or Step.Linger:
+                if (ReadTurn(body, kind == Wire.Kind.DuplexPart, frame) is { } duplexTurn)
+                    ReceiveDuplex(duplexTurn, frame.Profile);
                 break;
         }
     }
@@ -906,20 +953,21 @@ public sealed class AcousticSession : IAsyncDisposable
         }
         else
         {
-            byte[] chunk = transfer!.Next(ModemProfile.All[txProfile].PayloadBytes);
+            byte[] chunk = transfer!.Next(PayloadCapacity(txProfile));
             Turn.Flags state = LocalFlags();
             if (step == Step.FirstPoll && supportCancellation)
-                state |= Turn.CancellationCapability;
+                state |= supportFiles ? Turn.FileCapability : Turn.CancellationCapability;
             if (phase == Phase.Closing && ClosingReady())
                 state |= closeConfirmed ? Turn.Flags.Release : Turn.Flags.Finish;
-            pendingTurn = new Turn(nextTurn, transfer.Acknowledgment, state, rxProfile, chunk);
-            expectedReplyCapacity = ModemProfile.All[rxProfile].PayloadBytes;
+            ulong ack = step == Step.FirstPoll ? Turn.FirstAcknowledgment(supportBurst, preferDuplex) : transfer.Acknowledgment;
+            pendingTurn = new Turn(nextTurn, ack, state, rxProfile, chunk);
+            expectedReplyCapacity = PayloadCapacity(rxProfile);
             attempts = 0;
         }
 
         Publish();
-        await SendSecureAsync(Wire.Kind.Poll, pendingTurn.Encode(), DataFormat(txProfile, txModes)).ConfigureAwait(false);
-        due = Now + AirTime(ExchangeOverhead + expectedReplyCapacity, DataFormat(rxProfile, rxModes)) + ResponseMargin
+        await SendTurnAsync(Wire.Kind.Poll, Wire.Kind.PollPart, pendingTurn).ConfigureAwait(false);
+        due = Now + TurnAirTime(ExchangeOverhead + expectedReplyCapacity, DataFormat(rxProfile, rxModes)) + ResponseMargin
             + (Enhanced ? PlaybackAllowance : 0);
     }
 
@@ -934,8 +982,9 @@ public sealed class AcousticSession : IAsyncDisposable
         if (step == Step.AwaitFirst)
         {
             BeginTransfer();
-            transfer!.SupportsCancellation = supportCancellation && poll.Number == 1
-                && poll.State.HasFlag(Turn.CancellationCapability);
+            transfer!.SupportsCancellation = supportCancellation && poll.AdvertisesCancellation;
+            transfer.SupportsFiles = supportFiles && poll.AdvertisesFiles;
+            ConfigureTransport(poll);
             GoOnline();
         }
 
@@ -946,24 +995,26 @@ public sealed class AcousticSession : IAsyncDisposable
         {
             Apply(poll);
             bool release = poll.State.HasFlag(Turn.Flags.Release) && closeConfirmed && ClosingReady();
-            if (poll.State.HasFlag(Turn.Flags.Finish) && ClosingReady())
+            if (!poll.AdvertisesFiles && poll.State.HasFlag(Turn.Flags.Finish) && ClosingReady())
                 closeConfirmed = true;
 
-            byte[] chunk = transfer!.Next(ModemProfile.All[txProfile].PayloadBytes);
+            byte[] chunk = transfer!.Next(PayloadCapacity(txProfile));
             Turn.Flags state = LocalFlags();
             if (poll.Number == 1 && transfer!.SupportsCancellation)
-                state |= Turn.CancellationCapability;
+                state |= transfer.SupportsFiles ? Turn.FileCapability : Turn.CancellationCapability;
             if (release)
                 state |= Turn.Flags.Release;
             else if (closeConfirmed && ClosingReady())
                 state |= Turn.Flags.Finish;
-            lastReply = new Turn(poll.Number, transfer.Acknowledgment, state, rxProfile, chunk);
+            ulong ack = poll.Number == 1 ? Turn.FirstAcknowledgment(useBursts, fullDuplex) : transfer.Acknowledgment;
+            lastReply = new Turn(poll.Number, ack, state, rxProfile, chunk);
             Publish();
         }
 
         await PauseAsync(Guard).ConfigureAwait(false);
-        await SendSecureAsync(Wire.Kind.Reply, lastReply!.Encode(), DataFormat(txProfile, txModes)).ConfigureAwait(false);
-        if (lastReply.State.HasFlag(Turn.Flags.Release))
+        var reply = lastReply!;
+        await SendTurnAsync(Wire.Kind.Reply, Wire.Kind.ReplyPart, reply).ConfigureAwait(false);
+        if (reply.State.HasFlag(Turn.Flags.Release))
         {
             expires = Now + 32_000;
             if (step != Step.Linger)
@@ -989,7 +1040,9 @@ public sealed class AcousticSession : IAsyncDisposable
         rxProfile = profile;
         if (step == Step.FirstPoll)
         {
-            transfer!.SupportsCancellation = supportCancellation && reply.State.HasFlag(Turn.CancellationCapability);
+            transfer!.SupportsCancellation = supportCancellation && reply.AdvertisesCancellation;
+            transfer.SupportsFiles = supportFiles && reply.AdvertisesFiles;
+            ConfigureTransport(reply);
             GoOnline();
         }
 
@@ -1000,7 +1053,8 @@ public sealed class AcousticSession : IAsyncDisposable
             return;
         }
 
-        if (request.State.HasFlag(Turn.Flags.Finish) && reply.State.HasFlag(Turn.Flags.Finish) && ClosingReady())
+        if (!request.AdvertisesFiles && request.State.HasFlag(Turn.Flags.Finish)
+            && reply.State.HasFlag(Turn.Flags.Finish) && ClosingReady())
             closeConfirmed = true;
 
         if (attempts == 0 && (request.Chunk.Length > 0 || reply.Chunk.Length > 0) && ++stableTurns >= 5)
@@ -1018,14 +1072,13 @@ public sealed class AcousticSession : IAsyncDisposable
 
     private void Apply(Turn turn)
     {
-        int sent = transfer!.Confirm(turn.Acknowledgment);
-        int received = transfer.Accept(turn.Chunk);
+        int sent = turn.AdvertisesBurst ? 0 : transfer!.Confirm(turn.Acknowledgment);
+        int received = transfer!.Accept(turn.Chunk);
         if (sent != 0 || received != 0)
             throughput.Enqueue((Now, sent, received));
         peerClosing |= turn.State.HasFlag(Turn.Flags.Closing);
         peerDrained = turn.State.HasFlag(Turn.Flags.Drained);
-        peerQueued = turn.State.HasFlag(Turn.Flags.Queued)
-            && (turn.Number != 1 || !turn.State.HasFlag(Turn.CancellationCapability));
+        peerQueued = turn.State.HasFlag(Turn.Flags.Queued) && !turn.AdvertisesCancellation;
         if (closeWanted || peerClosing)
             ClosingStatus();
     }
@@ -1043,7 +1096,9 @@ public sealed class AcousticSession : IAsyncDisposable
 
     private void WakeCaller()
     {
-        if (caller && pendingTurn is null)
+        if (duplexStarted)
+            duplexRespond |= phase == Phase.Closing;
+        else if (caller && pendingTurn is null)
             due = Math.Min(due, Now + Guard);
     }
 
@@ -1080,10 +1135,11 @@ public sealed class AcousticSession : IAsyncDisposable
 
     private Task SendSecureAsync(Wire.Kind kind, byte[] bytes, FrameFormat format) => SendAsync(cipher!.Seal(kind, bytes), format);
 
-    private Task SendAsync(byte[] packet, FrameFormat format)
+    private async Task SendAsync(byte[] packet, FrameFormat format)
     {
         stop.Token.ThrowIfCancellationRequested();
-        return audio.PlayAsync(AcousticModem.Encode(packet, format), stop.Token);
+        await FinishDuplexPlaybackAsync().ConfigureAwait(false);
+        await audio.PlayAsync(AcousticModem.Encode(packet, format), stop.Token).ConfigureAwait(false);
     }
 
     private Task PauseAsync(int milliseconds) => Task.Delay(TimeSpan.FromMilliseconds(milliseconds), time, stop.Token);
@@ -1114,6 +1170,7 @@ public sealed class AcousticSession : IAsyncDisposable
 
     private void Reset(string? info = null, string? failure = null)
     {
+        ResetTransport();
         agreement?.Dispose();
         cipher?.Dispose();
         transfer?.Dispose();
@@ -1175,6 +1232,9 @@ public sealed class AcousticSession : IAsyncDisposable
         {
             ConversationId = visibleLink ? conversationId : null,
             SendProgress = visibleLink ? transfer?.SendProgress : null,
+            SupportsFileTransfer = visibleLink && transfer?.SupportsFiles == true,
+            BurstMode = visibleLink && useBursts,
+            FullDuplex = visibleLink && fullDuplex,
             TransmitCarrierHz = visibleLink && txProfile > 0 ? ModemProfile.All[txProfile].CarrierHz(txModes.Alternate(txProfile)) : 0,
             ReceiveCarrierHz = visibleLink && rxProfile > 0 ? ModemProfile.All[rxProfile].CarrierHz(rxModes.Alternate(rxProfile)) : 0,
         };

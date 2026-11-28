@@ -32,6 +32,7 @@ public sealed partial class MainWindow
         OutboundPassword.Text = settings.OutboundPassword;
         ExpectedPeer.Text = settings.ExpectedPeer;
         ModeBox.SelectedIndex = settings.RobustMode ? 1 : 0;
+        DuplexEnabled.IsChecked = settings.FullDuplex;
         MonitorEnabled.IsChecked = settings.MonitorOutput;
         InputMonitorEnabled.IsChecked = settings.MonitorInput;
         SelectConfiguredDevices();
@@ -75,6 +76,7 @@ public sealed partial class MainWindow
             InboundPassword = InboundPassword.Text ?? "",
             OutboundPassword = OutboundPassword.Text ?? "",
             RobustMode = ModeBox.SelectedIndex == 1,
+            FullDuplex = DuplexEnabled.IsChecked == true,
             ExpectedPeer = ExpectedPeer.Text?.Trim() ?? "",
         };
     }

@@ -80,7 +80,8 @@ public sealed class SessionTests(ITestOutputHelper output)
         await b.QueueAsync(outB);
 
         int dropOnce = 1;
-        wireB.Path = wave => Kind(wave) == Wire.Kind.Reply && Interlocked.Exchange(ref dropOnce, 0) == 1 ? null : wave.ToArray();
+        wireB.Path = wave => Kind(wave) is Wire.Kind.Reply or Wire.Kind.ReplyPart
+            && Interlocked.Exchange(ref dropOnce, 0) == 1 ? null : wave.ToArray();
         await b.CloseAsync();
         await Until(() => !a.Status.Busy && b.Status.State == Phase.Listening, a, b, 22);
         Assert.Equal("双方已确认关闭", a.Status.Detail);
@@ -263,7 +264,7 @@ public sealed class SessionTests(ITestOutputHelper output)
     }
 
     private static Wire.Kind Kind(ReadOnlyMemory<float> wave) =>
-        (Wire.Kind)(ModemTests.Decode(wave.ToArray()).Single().Packet![0] & 0x7f);
+        (Wire.Kind)(ModemTests.Decode(wave.ToArray()).First().Packet![0] & 0x7f);
 
     private static async Task Until(Func<bool> predicate, AcousticSession a, AcousticSession b, int timeoutSeconds = 14)
     {

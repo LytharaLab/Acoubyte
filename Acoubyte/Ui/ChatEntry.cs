@@ -18,11 +18,13 @@ public sealed class ChatEntry(MessageStore.TextMessage message, string delivery,
 
     public MessageStore.TextMessage Message { get; } = message;
 
-    public string Preview => Message.Preview;
+    public string Preview => Message.FileName ?? Message.Preview;
 
     public bool Truncated => Message.Truncated;
 
-    public bool CanCopy => !Message.Truncated;
+    public bool CanCopy => Message.FileName is null && !Message.Truncated;
+
+    public string SaveCaption => Message.FileName is null ? "保存全文" : "保存文件";
 
     public string Metadata => $"{(Message.Outgoing ? "我" : "对端")}  ·  {time}  ·  {delivery}  ·  {Message.ByteCount:N0} B";
 

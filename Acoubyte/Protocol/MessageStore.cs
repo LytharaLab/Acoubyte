@@ -5,9 +5,24 @@ namespace Acoubyte.Protocol;
 public sealed class MessageStore : IDisposable
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
-    private readonly string directory = Directory.CreateTempSubdirectory("Acoubyte-").FullName;
+    private readonly Lazy<string> directory;
 
-    public sealed record TextMessage(Guid Id, string Path, string Preview, long ByteCount, bool Truncated, bool Outgoing);
+    public MessageStore()
+        : this(null)
+    {
+    }
+
+    internal MessageStore(string? dataRoot)
+    {
+        directory = new Lazy<string>(() => dataRoot is null
+            ? Directory.CreateTempSubdirectory("Acoubyte-").FullName
+            : Directory.CreateDirectory(Path.Combine(dataRoot, $".spool-{Guid.NewGuid():N}")).FullName);
+    }
+
+    public sealed record TextMessage(Guid Id, string Path, string Preview, long ByteCount, bool Truncated, bool Outgoing)
+    {
+        public string? FileName { get; init; }
+    }
 
     public async Task<TextMessage> FromTextAsync(string text, CancellationToken cancellationToken = default)
     {
@@ -21,13 +36,37 @@ public sealed class MessageStore : IDisposable
         return await ImportAsync(reader, cancellationToken).ConfigureAwait(false);
     }
 
-    public string NewPath(Guid id) => Path.Combine(directory, id.ToString("N") + ".txt");
+    public async Task<TextMessage> FromAttachmentAsync(Stream source, string fileName, CancellationToken cancellationToken = default)
+    {
+        AttachmentHeader.ValidateName(fileName);
+        Guid id = Guid.NewGuid();
+        string path = NewPath(id, attachment: true);
+        try
+        {
+            await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true);
+            await source.CopyToAsync(file, cancellationToken).ConfigureAwait(false);
+            return new TextMessage(id, path, "", file.Length, false, true) { FileName = fileName };
+        }
+        catch
+        {
+            File.Delete(path);
+            throw;
+        }
+    }
+
+    public string NewPath(Guid id) => NewPath(id, attachment: false);
+
+    internal string NewPath(Guid id, bool attachment) => Path.Combine(directory.Value, id.ToString("N") + (attachment ? ".bin" : ".txt"));
 
     public TextMessage Finish(Guid id, bool outgoing) => Read(NewPath(id), id, outgoing);
 
-    internal static TextMessage Read(string path, Guid id, bool outgoing)
+    internal TextMessage FinishAttachment(Guid id, string fileName) => Read(NewPath(id, attachment: true), id, false, fileName);
+
+    internal static TextMessage Read(string path, Guid id, bool outgoing, string? fileName = null)
     {
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        if (fileName is not null)
+            return new TextMessage(id, path, "", file.Length, false, outgoing) { FileName = fileName };
         using var reader = new StreamReader(file, Utf8, detectEncodingFromByteOrderMarks: false);
         var buffer = new char[4001];
         int count = reader.ReadBlock(buffer, 0, buffer.Length);
@@ -39,9 +78,11 @@ public sealed class MessageStore : IDisposable
 
     public void Dispose()
     {
-        foreach (string file in Directory.EnumerateFiles(directory))
+        if (!directory.IsValueCreated)
+            return;
+        foreach (string file in Directory.EnumerateFiles(directory.Value))
             File.Delete(file);
-        Directory.Delete(directory);
+        Directory.Delete(directory.Value);
     }
 
     private async Task<TextMessage> ImportAsync(TextReader reader, CancellationToken cancellationToken)

@@ -5,6 +5,76 @@ namespace Acoubyte.Tests;
 
 public sealed class TextTransferTests
 {
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1027)]
+    public async Task AttachmentsPreserveRawBytesAndExcludeTheFragmentedNameFromProgress(int length)
+    {
+        using var sendStore = new MessageStore();
+        using var receiveStore = new MessageStore();
+        using var sender = new TextTransfer(sendStore) { SupportsFiles = true };
+        using var receiver = new TextTransfer(receiveStore) { SupportsFiles = true };
+        byte[] bytes = Enumerable.Range(0, length).Select(i => (byte)i).ToArray();
+        using var source = new MemoryStream(bytes);
+        string name = string.Concat(Enumerable.Repeat("原始文件🌊", 18));
+        var file = await sendStore.FromAttachmentAsync(source, name);
+        var received = new List<MessageStore.TextMessage>();
+        receiver.Arrived += received.Add;
+        sender.Enqueue(file);
+
+        while (sender.Queued != 0)
+        {
+            byte[] chunk = sender.Next(17);
+            int accepted = receiver.Accept(chunk);
+            Assert.Same(chunk, sender.Next(17));
+            Assert.Equal(0, receiver.Accept(chunk));
+            Assert.Equal(accepted, sender.Confirm(receiver.Acknowledgment));
+        }
+
+        var result = Assert.Single(received);
+        Assert.Equal(name, result.FileName);
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(result.Path));
+        Assert.Equal(new MessageSendProgress(file.Id, length, length, MessageSendState.Delivered, false), sender.SendProgress);
+    }
+
+    [Fact]
+    public async Task CancellingAFileRemovesThePartialSpoolAndKeepsNextMessageIntact()
+    {
+        using var sendStore = new MessageStore();
+        using var receiveStore = new MessageStore();
+        using var sender = new TextTransfer(sendStore) { SupportsFiles = true, SupportsCancellation = true };
+        using var receiver = new TextTransfer(receiveStore) { SupportsFiles = true, SupportsCancellation = true };
+        using var source = new MemoryStream(new byte[1024]);
+        var file = await sendStore.FromAttachmentAsync(source, "binary.dat");
+        var next = await sendStore.FromTextAsync("下一条");
+        var received = new List<MessageStore.TextMessage>();
+        receiver.Arrived += received.Add;
+        sender.Enqueue(file);
+        sender.Enqueue(next);
+
+        Assert.True(receiver.Accept(sender.Next(80)) > 0);
+        sender.Confirm(receiver.Acknowledgment);
+        Assert.True(sender.Cancel(file.Id));
+        receiver.Accept(sender.Next(80));
+        sender.Confirm(receiver.Acknowledgment);
+        Assert.Empty(Directory.EnumerateFiles(Path.GetDirectoryName(receiveStore.NewPath(Guid.Empty))!));
+
+        receiver.Accept(sender.Next(80));
+        sender.Confirm(receiver.Acknowledgment);
+        Assert.Equal("下一条", Assert.Single(received).Preview);
+    }
+
+    [Theory]
+    [InlineData("../escape.bin")]
+    [InlineData("file.txt:other")]
+    [InlineData("COM¹.txt")]
+    public async Task AttachmentNamesCannotBePathsOrDeviceNames(string name)
+    {
+        using var store = new MessageStore();
+        using var source = new MemoryStream();
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.FromAttachmentAsync(source, name));
+    }
+
     [Fact]
     public async Task CancelWaitsForInflightAcknowledgmentAndDiscardsPartialUtf8BeforeNextMessage()
     {

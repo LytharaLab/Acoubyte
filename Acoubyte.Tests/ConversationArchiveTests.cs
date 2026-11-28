@@ -1,12 +1,64 @@
 using System.Security.Cryptography;
 using Acoubyte.Protocol;
 using Acoubyte.Storage;
+using Microsoft.Data.Sqlite;
 using Xunit;
 
 namespace Acoubyte.Tests;
 
 public sealed class ConversationArchiveTests
 {
+    [Fact]
+    public async Task UpgradingTheHistoryDatabaseKeepsTextsAndClearsArchivedAttachmentBodies()
+    {
+        DirectoryInfo root = Directory.CreateTempSubdirectory("Acoubyte-file-history-");
+        try
+        {
+            var original = new ConversationArchive(root.FullName);
+            var peer = Proof(new SigningAccount(RandomNumberGenerator.GetBytes(32)));
+            Guid conversation = Guid.NewGuid();
+            original.Start(conversation, peer);
+            using var store = new MessageStore(root.FullName);
+            var text = await store.FromTextAsync("已存在的文本");
+            original.Append(conversation, text, "已送达");
+            using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = Path.Combine(root.FullName, "conversations", "history.sqlite3"),
+                Pooling = false,
+            }.ToString()))
+            {
+                connection.Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = "ALTER TABLE messages DROP COLUMN file_name; PRAGMA user_version = 1";
+                command.ExecuteNonQuery();
+            }
+
+            var upgraded = new ConversationArchive(root.FullName);
+            var old = upgraded.Read(Assert.Single(upgraded.Messages(conversation).Items))!;
+            Assert.Equal(text.Preview, old.Preview);
+            Assert.Null(old.FileName);
+            Guid source = Guid.NewGuid();
+            upgraded.Start(source, peer);
+            upgraded.SetArchived(source, true);
+            using var content = new MemoryStream([0, 255, 128]);
+            var attachment = await store.FromAttachmentAsync(content, "多字节 🌊.bin");
+            upgraded.Append(source, attachment, "已送达");
+            upgraded.Merge(conversation, 1);
+            var record = Assert.Single(upgraded.Messages(conversation).Items.Where(message => message.FileName is not null));
+            var restored = upgraded.Read(record)!;
+            Assert.Equal(attachment.FileName, restored.FileName);
+            Assert.Equal(new byte[] { 0, 255, 128 }, await File.ReadAllBytesAsync(restored.Path));
+            upgraded.Clear(conversation);
+            Assert.Empty(upgraded.Messages(conversation).Items);
+            Assert.False(File.Exists(restored.Path));
+            Assert.False(File.Exists(old.Path));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public async Task LegacyMessagesPageInBothDirectionsAndMergeAcrossArchiveWithBodiesAndTrustIntact()
     {

@@ -26,6 +26,10 @@ internal static class Wire
         Ready,
         Poll,
         Reply,
+        PollPart,
+        ReplyPart,
+        Duplex,
+        DuplexPart,
     }
 
     public static byte[] Plain(Kind kind, ulong caller, ulong answerer, ReadOnlySpan<byte> payload)

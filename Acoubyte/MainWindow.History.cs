@@ -361,7 +361,7 @@ public sealed partial class MainWindow
         if (selectedConversation is not { } record)
             return;
         if (await Confirmation.AskAsync(this, "清空对话",
-            "永久删除本机当前会话里的全部文本。会话记录、对端账号和签名仍会保留。", "清空对话"))
+            "永久删除本机当前会话里的全部文本和附件。会话记录、对端账号和签名仍会保留。", "清空对话"))
             await ChangeHistoryAsync(() => archive.Clear(record.Id), record.Id);
     });
 

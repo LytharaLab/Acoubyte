@@ -142,6 +142,8 @@
                                     <ComboBoxItem Content="自动 · 双向探测" />
                                     <ComboBoxItem Content="稳健 · 8-FSK 数据通道" />
                                 </ComboBox>
+                                <CheckBox x:Name="DuplexEnabled" Content="启用全双工（独立收发线路）"
+                                          ToolTip.Tip="双方均开启才会同时收发。回采本机输出设备时自动使用轮转收发。其他会混入本机输出的线路请手动关闭。" />
                             </StackPanel>
                         </Expander>
                       </StackPanel>
@@ -263,7 +265,7 @@
                                             <TextBlock IsVisible="{Binding Truncated}" Text="这里只显示预览，可保存完整文本。" Classes="quiet" />
                                             <StackPanel Orientation="Horizontal" Spacing="5">
                                                 <Button Content="复制" Classes="small link" IsVisible="{Binding CanCopy}" Click="CopyClicked" />
-                                                <Button Content="保存全文" Classes="small link" Click="SaveClicked" />
+                                                <Button Content="{Binding SaveCaption}" Classes="small link" Click="SaveClicked" />
                                             </StackPanel>
                                         </StackPanel>
                                     </Border>
@@ -296,8 +298,14 @@
                                          AutomationProperties.Name="消息文本" />
                                 <Button Grid.Column="1" x:Name="SendButton" Content="发送" Classes="primary" Click="SendClicked"
                                         MinWidth="103" HorizontalAlignment="Stretch" />
-                                <Button Grid.Row="1" Grid.Column="1" x:Name="FileButton" Content="发送文本文件" Click="FileClicked" Classes="small"
-                                        MinWidth="103" HorizontalAlignment="Stretch" />
+                                <SplitButton Grid.Row="1" Grid.Column="1" x:Name="FileButton" Content="发送文件" Click="FileClicked"
+                                             MinWidth="103" HorizontalAlignment="Stretch">
+                                    <SplitButton.Flyout>
+                                        <MenuFlyout>
+                                            <MenuItem Header="将文本文件作为消息发送" Click="SendTextFileClicked" />
+                                        </MenuFlyout>
+                                    </SplitButton.Flyout>
+                                </SplitButton>
                             </Grid>
                         </StackPanel>
                     </Border>

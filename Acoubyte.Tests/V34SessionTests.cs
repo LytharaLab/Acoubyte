@@ -9,6 +9,21 @@ namespace Acoubyte.Tests;
 public sealed class V34SessionTests(ITestOutputHelper output)
 {
     [Fact]
+    public async Task ThreeFrameTurnsRaiseGoodputOnTheSameCleanPcmPipe()
+    {
+        Run legacy = await ExchangeAsync(true, true);
+        Run bursts = await ExchangeAsync(true, true, burst: true);
+        Assert.Equal(6, legacy.Sender.TransmitProfile);
+        Assert.Equal(6, bursts.Sender.TransmitProfile);
+        Assert.False(legacy.Sender.BurstMode);
+        Assert.True(bursts.Sender.BurstMode);
+        Assert.False(bursts.Sender.FullDuplex);
+        Assert.True(bursts.BitsPerSecond > 1.15 * legacy.BitsPerSecond,
+            $"Single-frame {legacy.BitsPerSecond:F0}, three-frame {bursts.BitsPerSecond:F0} bit/s");
+        output.WriteLine($"Same clean PCM with turn guards: {legacy.BitsPerSecond:F0} → {bursts.BitsPerSecond:F0} bit/s");
+    }
+
+    [Fact]
     public async Task FasterModeImprovesMeasuredPayloadGoodputOnSamePcmPipe()
     {
         Run legacy = await ExchangeAsync(false, false);
@@ -142,7 +157,7 @@ public sealed class V34SessionTests(ITestOutputHelper output)
 
     private static async Task<Run> ExchangeAsync(bool newCaller, bool newAnswerer, Func<ReadOnlyMemory<float>, float[]?>? path = null,
         byte ceiling = 6, int messageCount = 190, Func<ReadOnlyMemory<float>, float[]?>? reversePath = null,
-        bool listenerFixedTone = true)
+        bool listenerFixedTone = true, bool burst = false)
     {
         var clock = new SimulatedAudio.Clock(11);
         await using var wireA = new SimulatedAudio(clock);
@@ -155,8 +170,9 @@ public sealed class V34SessionTests(ITestOutputHelper output)
         wireB.Connect(wireA);
         using var storeA = new MessageStore();
         using var storeB = new MessageStore();
-        await using var a = new AcousticSession(wireA, storeA, clock, newCaller, supportCancellation: newCaller);
-        await using var b = new AcousticSession(wireB, storeB, clock, newAnswerer, listenerFixedTone, supportCancellation: newAnswerer);
+        await using var a = new AcousticSession(wireA, storeA, clock, newCaller, supportCancellation: newCaller, supportBurst: burst);
+        await using var b = new AcousticSession(wireB, storeB, clock, newAnswerer, listenerFixedTone,
+            supportCancellation: newAnswerer, supportBurst: burst);
         var received = new TaskCompletionSource<MessageStore.TextMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         var delivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         b.MessageChanged += (message, state) =>
