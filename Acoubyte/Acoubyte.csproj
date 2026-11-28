@@ -24,6 +24,15 @@
     </ItemGroup>
 
     <ItemGroup>
+<<<<<<< HEAD
+=======
+      <None Include="..\LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+      <None Include="..\THIRD-PARTY-NOTICES.md" Link="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+      <None Include="..\third-party\licenses\*.txt" Link="third-party\licenses\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+
+    <ItemGroup>
+>>>>>>> bf16adf (发布准备：补充 MIT 许可证、安全策略与版本信息)
       <InternalsVisibleTo Include="Acoubyte.Tests" />
       <PackageReference Include="Avalonia.Desktop" Version="12.1.4" />
       <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.4" />

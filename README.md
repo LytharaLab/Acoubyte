@@ -92,6 +92,13 @@ dotnet test .\Acoubyte.Tests\Acoubyte.Tests.csproj -c Release --filter 'Audio!=F
 
 仿真覆盖干净 PCM、G.711 μ-law 窄带及回声、噪声、时钟偏移、Opus 语音编解码、失帧回退、双端同时发送、长文本和协商关闭。Roblox、Discord 和手机通话的实际表现取决于各自的编解码和音频处理，当前验证范围是本地管道。
 
+<<<<<<< HEAD
+=======
+## 第三方组件
+
+应用使用 Avalonia、SkiaSharp、BouncyCastle、NAudio、Microsoft.Data.Sqlite 和 SQLitePCLRaw 等开源组件。完整清单、版权信息和许可证文本见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)；发布包中同样包含该文件与 `third-party/licenses/` 目录。
+
+>>>>>>> bf16adf (发布准备：补充 MIT 许可证、安全策略与版本信息)
 ## 许可证
 
 本项目以 [MIT 许可证](LICENSE) 发布，Copyright © 2026 LytharaLab。
