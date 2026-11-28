@@ -1,0 +1,100 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Acoubyte.App" RequestedThemeVariant="Dark">
+    <Application.Resources>
+        <SolidColorBrush x:Key="CanvasBrush" Color="#0D131C" />
+        <SolidColorBrush x:Key="PanelBrush" Color="#131D29" />
+        <SolidColorBrush x:Key="FieldBrush" Color="#0D1621" />
+        <SolidColorBrush x:Key="RaisedBrush" Color="#1A2838" />
+        <SolidColorBrush x:Key="LineBrush" Color="#2B3B4C" />
+        <SolidColorBrush x:Key="TextBrush" Color="#E8F0F6" />
+        <SolidColorBrush x:Key="MutedBrush" Color="#A5B6C8" />
+        <SolidColorBrush x:Key="QuietBrush" Color="#8195AA" />
+        <SolidColorBrush x:Key="MintBrush" Color="#67E4C4" />
+        <SolidColorBrush x:Key="PeriwinkleBrush" Color="#B0B5FF" />
+        <SolidColorBrush x:Key="CautionBrush" Color="#FFD08D" />
+        <SolidColorBrush x:Key="DangerBrush" Color="#FFAAA7" />
+        <Color x:Key="SystemAccentColor">#67E4C4</Color>
+    </Application.Resources>
+    <Application.Styles>
+        <FluentTheme />
+        <Style Selector="Window">
+            <Setter Property="FontFamily" Value="Microsoft YaHei UI, Segoe UI, Noto Sans CJK SC" />
+            <Setter Property="Background" Value="{StaticResource CanvasBrush}" />
+            <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
+            <Setter Property="FontSize" Value="13" />
+        </Style>
+        <Style Selector="TextBlock.section">
+            <Setter Property="FontSize" Value="15" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+        <Style Selector="TextBlock.quiet">
+            <Setter Property="Foreground" Value="{StaticResource QuietBrush}" />
+            <Setter Property="FontSize" Value="11" />
+        </Style>
+        <Style Selector="TextBlock.muted">
+            <Setter Property="Foreground" Value="{StaticResource MutedBrush}" />
+        </Style>
+        <Style Selector="TextBlock.mono">
+            <Setter Property="FontFamily" Value="Cascadia Mono, Consolas, Microsoft YaHei UI" />
+        </Style>
+        <Style Selector="Border.card">
+            <Setter Property="Background" Value="{StaticResource PanelBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource LineBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="15" />
+        </Style>
+        <Style Selector="Button">
+            <Setter Property="Background" Value="{StaticResource RaisedBrush}" />
+            <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource LineBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="HorizontalContentAlignment" Value="Center" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Padding" Value="12,7" />
+            <Setter Property="MinHeight" Value="32" />
+        </Style>
+        <Style Selector="Button.primary">
+            <Setter Property="Background" Value="{StaticResource MintBrush}" />
+            <Setter Property="Foreground" Value="#082C26" />
+            <Setter Property="BorderBrush" Value="{StaticResource MintBrush}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+        <Style Selector="Button.primary:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="#A0F5DE" />
+            <Setter Property="Foreground" Value="#082C26" />
+        </Style>
+        <Style Selector="Button.danger">
+            <Setter Property="Background" Value="#342429" />
+            <Setter Property="Foreground" Value="{StaticResource DangerBrush}" />
+            <Setter Property="BorderBrush" Value="#70464D" />
+        </Style>
+        <Style Selector="Button.small">
+            <Setter Property="MinHeight" Value="25" />
+            <Setter Property="Padding" Value="8,3" />
+            <Setter Property="FontSize" Value="11" />
+        </Style>
+        <Style Selector="Button.link">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Foreground" Value="{StaticResource MintBrush}" />
+        </Style>
+        <Style Selector="Button:disabled /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="#1A2734" />
+            <Setter Property="Foreground" Value="{StaticResource QuietBrush}" />
+            <Setter Property="BorderBrush" Value="#2A3949" />
+        </Style>
+        <Style Selector="TextBox, ComboBox">
+            <Setter Property="Background" Value="{StaticResource FieldBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource LineBrush}" />
+            <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="MinHeight" Value="34" />
+        </Style>
+        <Style Selector="TextBox:disabled /template/ Border#PART_BorderElement">
+            <Setter Property="Background" Value="#15212E" />
+            <Setter Property="BorderBrush" Value="#2A3949" />
+        </Style>
+    </Application.Styles>
+</Application>

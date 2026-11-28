@@ -1,0 +1,69 @@
+using System.Diagnostics;
+using Acoubyte.Audio;
+using Acoubyte.Modem;
+
+namespace Acoubyte.Tests;
+
+internal sealed class SimulatedAudio(SimulatedAudio.Clock clock) : IAudioDuplex
+{
+    private readonly List<SimulatedAudio> recipients = [];
+    private readonly object capture = new();
+    private long airSamples;
+    private int bursts;
+
+    public event Action<ReadOnlyMemory<float>>? Input;
+
+    public event Action<Exception>? Faulted;
+
+    public Func<ReadOnlyMemory<float>, float[]?> Path { get; set; } = wave => wave.ToArray();
+
+    public Func<float[], Task<float[]>>? Codec { get; init; }
+
+    public long AirSamples => Interlocked.Read(ref airSamples);
+
+    public int Bursts => Volatile.Read(ref bursts);
+
+    public void Connect(params SimulatedAudio[] targets) => recipients.AddRange(targets);
+
+    public void ReportFault(Exception exception) => Faulted?.Invoke(exception);
+
+    public async Task PlayAsync(ReadOnlyMemory<float> waveform, CancellationToken cancellationToken)
+    {
+        Interlocked.Add(ref airSamples, waveform.Length);
+        Interlocked.Increment(ref bursts);
+        float[]? heard = Path(waveform);
+        Task<float[]>? encoded = heard is not null && Codec is { } run ? run(heard) : null;
+        double seconds = (double)waveform.Length / ModemProfile.SampleRate;
+        await Task.Delay(TimeSpan.FromSeconds(seconds), clock, cancellationToken);
+        if (encoded is not null)
+            heard = await encoded;
+        if (heard is null)
+            return;
+
+        foreach (SimulatedAudio recipient in recipients)
+            recipient.Deliver(heard);
+    }
+
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+    private void Deliver(float[] wave)
+    {
+        lock (capture)
+        {
+            for (int i = 0; i < wave.Length; i += 237)
+                Input?.Invoke(wave.AsMemory(i, Math.Min(237, wave.Length - i)));
+        }
+    }
+
+    internal sealed class Clock(double speed) : TimeProvider
+    {
+        private readonly long start = Stopwatch.GetTimestamp();
+
+        public override long GetTimestamp() => start + (long)((Stopwatch.GetTimestamp() - start) * speed);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            => System.CreateTimer(callback, state, Scale(dueTime), Scale(period));
+
+        private TimeSpan Scale(TimeSpan input) => input == Timeout.InfiniteTimeSpan ? input : input / speed;
+    }
+}

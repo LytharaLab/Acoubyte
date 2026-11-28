@@ -1,0 +1,224 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="using:Acoubyte.Ui"
+        x:Class="Acoubyte.MainWindow"
+        Title="Acoubyte" Width="1240" Height="820" MinWidth="920" MinHeight="680"
+        WindowStartupLocation="CenterScreen" Opened="WindowOpened" Closing="WindowClosing" SizeChanged="WindowResized">
+    <Grid x:Name="LayoutRoot" Margin="24,16,24,10" RowDefinitions="64,178,102,*,30" RowSpacing="12">
+        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+            <StackPanel Orientation="Horizontal" Spacing="14">
+                <Border Width="46" Height="46" CornerRadius="13" BorderThickness="1" BorderBrush="#3B7269" Background="#173D37">
+                    <Viewbox Width="29" Height="29">
+                        <Path Width="32" Height="32" Stroke="{StaticResource MintBrush}" StrokeThickness="2.35"
+                              StrokeLineCap="Round" StrokeJoin="Round" Data="M 2,16 L 7,16 11,7 16,25 21,10 25,16 30,16" />
+                    </Viewbox>
+                </Border>
+                <StackPanel Spacing="0" VerticalAlignment="Center">
+                    <TextBlock Text="Acoubyte" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="31" FontWeight="Bold" />
+                    <TextBlock Text="点对点音频通信" Classes="muted" FontSize="12" Margin="1,-2,0,0" />
+                </StackPanel>
+            </StackPanel>
+            <Border Grid.Column="1" BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="22"
+                    Padding="13,8" VerticalAlignment="Center" Background="{StaticResource PanelBrush}">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Ellipse x:Name="StateLight" Width="8" Height="8" Fill="{StaticResource QuietBrush}" VerticalAlignment="Center" />
+                    <TextBlock x:Name="StateBadge" Text="待命" Classes="muted" FontSize="12" />
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <Grid Grid.Row="1" ColumnDefinitions="*,*" ColumnSpacing="14">
+            <Border Classes="card" Padding="14,10,14,12">
+                <Grid RowDefinitions="34,*" RowSpacing="6">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+                            <Border Width="25" Height="25" CornerRadius="7" Background="#20443D">
+                                <PathIcon Width="12" Height="12" Foreground="{StaticResource MintBrush}"
+                                          Data="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zm-6 8a1 1 0 1 0-2 0 8 8 0 0 0 7 7.94V21H8a1 1 0 1 0 0 2h8a1 1 0 1 0 0-2h-3v-2.06A8 8 0 0 0 20 11a1 1 0 1 0-2 0 6 6 0 0 1-12 0z" />
+                            </Border>
+                            <TextBlock Text="输入频谱" Classes="section" VerticalAlignment="Center" />
+                            <TextBlock x:Name="InputCapture" Text="监看未开启" Classes="quiet" VerticalAlignment="Center" Margin="2,1,0,0" />
+                        </StackPanel>
+                        <TextBlock Grid.Column="1" x:Name="InputLevel" Text="— dBFS" Classes="mono muted" VerticalAlignment="Center" />
+                    </Grid>
+                    <ui:SpectrumPlot Grid.Row="1" x:Name="InputPlot" AutomationProperties.Name="实时输入频谱，从 0 到 6 千赫" />
+                </Grid>
+            </Border>
+            <Border Grid.Column="1" Classes="card" Padding="14,10,14,12">
+                <Grid RowDefinitions="34,*" RowSpacing="6">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+                            <Border Width="25" Height="25" CornerRadius="7" Background="#34395D">
+                                <PathIcon Width="12" Height="12" Foreground="{StaticResource PeriwinkleBrush}"
+                                          Data="M4 9h4l5-4v14l-5-4H4zm11-.5a4 4 0 0 1 0 7v-2.3a2 2 0 0 0 0-2.4zm2-3a8 8 0 0 1 0 13v-2.2a6 6 0 0 0 0-8.6z" />
+                            </Border>
+                            <TextBlock Text="输出频谱" Classes="section" VerticalAlignment="Center" />
+                            <TextBlock Text="调制器输出" Classes="quiet" VerticalAlignment="Center" Margin="2,1,0,0" />
+                        </StackPanel>
+                        <TextBlock Grid.Column="1" x:Name="OutputLevel" Text="— dBFS" Classes="mono muted" VerticalAlignment="Center" />
+                    </Grid>
+                    <ui:SpectrumPlot Grid.Row="1" x:Name="OutputPlot" AutomationProperties.Name="实时输出频谱，从 0 到 6 千赫" />
+                </Grid>
+            </Border>
+        </Grid>
+
+        <Border Grid.Row="2" Classes="card" Padding="15,11">
+            <Grid ColumnDefinitions="2.1*,1.2*,1.2*,1.14*" ColumnSpacing="16">
+                <StackPanel Spacing="5" VerticalAlignment="Center">
+                    <TextBlock Text="链路状态" Classes="quiet" />
+                    <TextBlock x:Name="LinkTitle" Text="音频通道待命" FontSize="18" FontWeight="SemiBold" />
+                    <TextBlock x:Name="LinkDescription" Text="监听来电，或建立新连接" Classes="muted" FontSize="12"
+                               TextWrapping="Wrap" MaxLines="2" />
+                </StackPanel>
+                <Border Grid.Column="1" BorderBrush="{StaticResource LineBrush}" BorderThickness="1,0,0,0" Padding="16,0,0,0">
+                    <StackPanel Spacing="3" VerticalAlignment="Center">
+                        <TextBlock Text="实际发送" Classes="quiet" />
+                        <TextBlock x:Name="TxRate" Text="0 bit/s" Classes="mono" FontSize="21" Foreground="{StaticResource MintBrush}" />
+                        <TextBlock x:Name="TxProfile" Text="—" Classes="muted" FontSize="11" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </Border>
+                <Border Grid.Column="2" BorderBrush="{StaticResource LineBrush}" BorderThickness="1,0,0,0" Padding="16,0,0,0">
+                    <StackPanel Spacing="3" VerticalAlignment="Center">
+                        <TextBlock Text="实际接收" Classes="quiet" />
+                        <TextBlock x:Name="RxRate" Text="0 bit/s" Classes="mono" FontSize="21" Foreground="{StaticResource PeriwinkleBrush}" />
+                        <TextBlock x:Name="RxProfile" Text="—" Classes="muted" FontSize="11" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </Border>
+                <Border Grid.Column="3" BorderBrush="{StaticResource LineBrush}" BorderThickness="1,0,0,0" Padding="16,0,0,0"
+                        ToolTip.Tip="相对于调制信号的误差功率。重传计数单独显示于底部。">
+                    <StackPanel Spacing="5" VerticalAlignment="Center">
+                        <TextBlock Text="信号干扰估计" Classes="quiet" />
+                        <TextBlock x:Name="Interference" Text="—" Classes="mono" FontSize="21" />
+                        <ProgressBar x:Name="InterferenceBar" Height="4" Maximum="100" Value="0" CornerRadius="2"
+                                     Background="{StaticResource RaisedBrush}" Foreground="{StaticResource MintBrush}" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
+
+        <Grid Grid.Row="3" ColumnDefinitions="332,*" ColumnSpacing="14">
+            <Border Classes="card" ClipToBounds="True">
+                <Grid RowDefinitions="*,Auto">
+                    <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                      <StackPanel Margin="16,13,16,11" Spacing="9">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Text="音频设备" Classes="section" VerticalAlignment="Center" />
+                            <Button Grid.Column="1" x:Name="RefreshButton" Content="刷新设备" Classes="small link" Click="RefreshClicked" />
+                        </Grid>
+                        <TextBlock Text="输入 · 麦克风、线路或扬声器回采" Classes="muted" FontSize="12" />
+                        <ComboBox x:Name="InputDevice" HorizontalAlignment="Stretch" SelectionChanged="DeviceChanged"
+                                  AutomationProperties.Name="输入音频设备" MaxDropDownHeight="310" />
+                        <TextBlock Text="输出 · 扬声器或虚拟音频设备" Classes="muted" FontSize="12" />
+                        <ComboBox x:Name="OutputDevice" HorizontalAlignment="Stretch" SelectionChanged="DeviceChanged"
+                                  AutomationProperties.Name="输出音频设备" MaxDropDownHeight="310" />
+                        <Grid ColumnDefinitions="*,*" ColumnSpacing="8" Margin="0,1,0,1">
+                            <Button x:Name="PreviewButton" Content="开启监看" Click="PreviewClicked" HorizontalAlignment="Stretch" />
+                            <Button Grid.Column="1" x:Name="ToneButton" Content="输出试音" Click="ToneClicked" HorizontalAlignment="Stretch" />
+                        </Grid>
+                        <Border Height="1" Background="{StaticResource LineBrush}" Margin="0,3" />
+                        <Expander x:Name="ConnectionSettings" Header="连接设置" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                  Background="{StaticResource FieldBrush}" CornerRadius="8" Padding="10,6" Margin="0,0,0,1">
+                            <StackPanel Margin="0,7,0,1" Spacing="7">
+                                <TextBlock Text="来电口令" Classes="muted" FontSize="12" />
+                                <TextBox x:Name="InboundPassword" PasswordChar="●" PlaceholderText="留空则允许无口令连接" AutomationProperties.Name="来电口令" />
+                                <TextBlock Text="对端口令" Classes="muted" FontSize="12" />
+                                <TextBox x:Name="OutboundPassword" PasswordChar="●" PlaceholderText="对端要求口令时填写" AutomationProperties.Name="对端口令" />
+                                <TextBlock Text="调制档位上限" Classes="muted" FontSize="12" />
+                                <ComboBox x:Name="ModeBox" SelectedIndex="0" HorizontalAlignment="Stretch" AutomationProperties.Name="调制档位上限">
+                                    <ComboBoxItem Content="自动 · 双向探测" />
+                                    <ComboBoxItem Content="稳健 · 8-FSK 数据通道" />
+                                </ComboBox>
+                            </StackPanel>
+                        </Expander>
+                      </StackPanel>
+                    </ScrollViewer>
+                    <Border Grid.Row="1" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,0,0" Padding="16,9,16,11">
+                        <StackPanel Spacing="6">
+                            <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+                                <Button x:Name="ListenButton" Content="开始监听" Height="37" Click="ListenClicked" HorizontalAlignment="Stretch" />
+                                <Button Grid.Column="1" x:Name="ConnectButton" Classes="primary" Content="建立连接" Height="37"
+                                        Click="ConnectClicked" HorizontalAlignment="Stretch" />
+                            </Grid>
+                            <TextBlock Text="一端监听，一端呼叫。两路音频需要分别接通。" Classes="quiet" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </Border>
+
+            <Border Grid.Column="1" Classes="card" ClipToBounds="True">
+                <Grid RowDefinitions="Auto,Auto,*,Auto">
+                    <Border Grid.Row="0" BorderThickness="0,0,0,1" BorderBrush="{StaticResource LineBrush}" Padding="16,12">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+                                <PathIcon Width="15" Height="15" Foreground="{StaticResource MintBrush}"
+                                          Data="M3 3h18v14H9l-6 5zm2 2v12.7L8.3 15H19V5zm3 3h8v2H8zm0 4h6v1H8z" />
+                                <TextBlock Text="文本会话" Classes="section" VerticalAlignment="Center" />
+                            </StackPanel>
+                            <TextBlock Grid.Column="1" x:Name="QueueLabel" Text="" Classes="quiet" VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+                    <Border Grid.Row="1" x:Name="ErrorBanner" IsVisible="False" Background="#34242B" BorderBrush="#774754" BorderThickness="1"
+                            CornerRadius="8" Padding="10,6" Margin="12,9,12,0">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                            <TextBlock x:Name="ErrorText" Foreground="{StaticResource DangerBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                            <Button Grid.Column="1" Content="关闭" Classes="small" Click="DismissError" />
+                        </Grid>
+                    </Border>
+                    <Grid Grid.Row="2" Background="{StaticResource FieldBrush}" MinHeight="72" Margin="0,1,0,0">
+                        <StackPanel x:Name="EmptyChat" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8" Margin="6">
+                            <Border Width="44" Height="40" HorizontalAlignment="Center" CornerRadius="12"
+                                    Background="#1A2C3A" BorderBrush="#354C5F" BorderThickness="1">
+                                <PathIcon Width="21" Height="21" Foreground="{StaticResource QuietBrush}"
+                                          Data="M3 3h18v14H9l-6 5zm2 2v12.7L8.3 15H19V5zm3 3h8v2H8zm0 4h6v1H8z" />
+                            </Border>
+                            <TextBlock x:Name="EmptyText" Text="建立音频连接后即可交换文本" Classes="muted" HorizontalAlignment="Center" />
+                        </StackPanel>
+                        <ListBox x:Name="Conversation" Background="Transparent" BorderThickness="0" Margin="12,6"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="会话消息">
+                            <ListBox.Styles>
+                                <Style Selector="ListBoxItem">
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                    <Setter Property="Padding" Value="1,4" />
+                                </Style>
+                            </ListBox.Styles>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate x:DataType="ui:ChatEntry">
+                                    <Border HorizontalAlignment="{Binding Alignment}" Width="440" MaxWidth="440" Padding="11,8"
+                                            Background="{Binding Fill}" BorderBrush="{Binding Edge}" BorderThickness="1" CornerRadius="10">
+                                        <StackPanel Spacing="5">
+                                            <TextBlock Text="{Binding Metadata}" Classes="quiet" TextWrapping="Wrap" />
+                                            <SelectableTextBlock Text="{Binding Preview}" TextWrapping="Wrap" FontSize="13" />
+                                            <TextBlock IsVisible="{Binding Truncated}" Text="这里只显示预览，可保存完整文本。" Classes="quiet" />
+                                            <StackPanel Orientation="Horizontal" Spacing="5">
+                                                <Button Content="复制" Classes="small link" IsVisible="{Binding CanCopy}" Click="CopyClicked" />
+                                                <Button Content="保存全文" Classes="small link" Click="SaveClicked" />
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Grid>
+                    <Border Grid.Row="3" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,0,0" Padding="12,9">
+                        <Grid ColumnDefinitions="*,Auto" RowDefinitions="*,Auto" ColumnSpacing="9" RowSpacing="5">
+                            <TextBox Grid.RowSpan="2" x:Name="Composer" AcceptsReturn="True" TextWrapping="Wrap" PlaceholderText="输入文本消息…"
+                                     MinHeight="68" MaxHeight="135" TextChanged="ComposeChanged" KeyDown="ComposeKeyDown"
+                                     AutomationProperties.Name="消息文本" />
+                            <Button Grid.Column="1" x:Name="SendButton" Content="发送" Classes="primary" Click="SendClicked"
+                                    MinWidth="103" HorizontalAlignment="Stretch" />
+                            <Button Grid.Row="1" Grid.Column="1" x:Name="FileButton" Content="发送文本文件" Click="FileClicked" Classes="small"
+                                    MinWidth="103" HorizontalAlignment="Stretch" />
+                        </Grid>
+                    </Border>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <Grid Grid.Row="4" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="17" VerticalAlignment="Center">
+            <TextBlock x:Name="Fingerprint" Text="会话指纹  —" Classes="mono quiet" VerticalAlignment="Center"
+                       ToolTip.Tip="双方屏幕上的指纹应一致。无口令时可通过可信方式核对。" />
+            <TextBlock Grid.Column="1" x:Name="CorrectionCount" Text="纠错  0 bit   ·   重传  0" Classes="mono quiet" VerticalAlignment="Center" />
+            <TextBlock Grid.Column="2" Text="12 kHz PCM   ·   话带 300–3400 Hz" Classes="mono quiet" VerticalAlignment="Center" />
+        </Grid>
+    </Grid>
+</Window>

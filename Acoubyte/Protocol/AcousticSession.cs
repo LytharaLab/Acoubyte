@@ -1,0 +1,1051 @@
+using System.Security.Cryptography;
+using System.Threading.Channels;
+using Acoubyte.Audio;
+using Acoubyte.Modem;
+using Phase = Acoubyte.Protocol.LinkStatus.Phase;
+
+namespace Acoubyte.Protocol;
+
+public sealed class AcousticSession : IAsyncDisposable
+{
+    private const int Guard = 160;
+    private const int SlotPadding = 360;
+    private const int DiscoverySlots = 4;
+    private const int DiscoveryRounds = 2;
+    private const int ResponseMargin = 1150;
+    private const int PlaybackAllowance = 250;
+    private const int SecureOverhead = 33;
+    private const int ExchangeOverhead = 60;
+    private const int KeepAlive = 1400;
+    private const int PeerSilence = 100_000;
+    private const byte PasswordFlag = 1;
+    private const byte V34Flag = 2;
+    private const byte ToneFlag = 4;
+
+    private readonly IAudioDuplex audio;
+    private readonly MessageStore store;
+    private readonly TimeProvider time;
+    private readonly bool supportV34;
+    private readonly bool supportFixedTone;
+    private readonly long started;
+    private readonly AcousticReceiver receiver = new();
+    private readonly Channel<Func<Task>> jobs = Channel.CreateUnbounded<Func<Task>>(new UnboundedChannelOptions
+    {
+        SingleReader = true,
+    });
+    private readonly CancellationTokenSource stop = new();
+    private readonly ITimer timer;
+    private readonly Task worker;
+    private readonly Dictionary<ulong, byte> offers = new();
+    private readonly Dictionary<FrameFormat, double> probeErrors = new();
+    private readonly Queue<(long Time, int Sent, int Received)> throughput = new();
+
+    private LinkStatus status = new(Phase.Idle, "音频通道待命", 0, 0, null, 0, 0, 0, 0, 0, null, false, null);
+    private Phase phase = Phase.Idle;
+    private string detail = "音频通道待命";
+    private string? error;
+    private Step step;
+    private bool listen;
+    private bool caller;
+    private bool discoveryTone;
+    private string incomingPassword = string.Empty;
+    private string outgoingPassword = string.Empty;
+    private byte localCeiling = (byte)(ModemProfile.All.Count - 1);
+    private byte commonCeiling;
+    private TrainedModes txModes = TrainedModes.Fsk;
+    private TrainedModes rxModes = TrainedModes.Fsk;
+    private byte txLinePlan;
+    private byte rxLinePlan;
+    private byte txProfile;
+    private byte rxProfile;
+    private ulong callerId;
+    private ulong answererId;
+    private byte offerFlags;
+    private int round;
+    private int offeredRound = -1;
+    private long due;
+    private long expires;
+    private long lastContact;
+    private long nextIncomingCall;
+    private int attempts;
+    private bool detectedAnswer;
+    private byte[]? selection;
+    private byte[]? keyPacket;
+    private KeyAgreement? agreement;
+    private SessionCipher? cipher;
+    private TextTransfer? transfer;
+    private Turn? pendingTurn;
+    private Turn? lastReply;
+    private int expectedReplyCapacity;
+    private ulong nextTurn = 1;
+    private bool closeWanted;
+    private bool peerClosing;
+    private bool peerDrained;
+    private bool peerQueued;
+    private bool closeConfirmed;
+    private int stableTurns;
+    private int corrections;
+    private int retries;
+    private double? impairment;
+    private int ticking;
+    private int disposed;
+
+    public AcousticSession(IAudioDuplex audio, MessageStore store, TimeProvider? time = null)
+        : this(audio, store, time, supportV34: true)
+    {
+    }
+
+    internal AcousticSession(IAudioDuplex audio, MessageStore store, TimeProvider? time, bool supportV34,
+        bool supportFixedTone = true)
+    {
+        this.audio = audio;
+        this.store = store;
+        this.time = time ?? TimeProvider.System;
+        this.supportV34 = supportV34;
+        this.supportFixedTone = supportV34 && supportFixedTone;
+        started = this.time.GetTimestamp();
+        audio.Input += AppendInput;
+        audio.Faulted += AudioFailed;
+        receiver.Received += FrameReceived;
+        worker = Task.Run(WorkAsync);
+        timer = this.time.CreateTimer(_ => EnqueueTick(), null, TimeSpan.FromMilliseconds(40), TimeSpan.FromMilliseconds(40));
+    }
+
+    public event Action<LinkStatus>? StatusChanged;
+
+    public event Action<MessageStore.TextMessage, string>? MessageChanged;
+
+    public LinkStatus Status => Volatile.Read(ref status);
+
+    private long Now => (long)time.GetElapsedTime(started).TotalMilliseconds;
+
+    private bool InLink => step is Step.Active or Step.Linger;
+
+    private bool Enhanced => (offerFlags & V34Flag) != 0;
+
+    private bool NativeTone => (offerFlags & ToneFlag) != 0;
+
+    private FrameFormat DiscoveryFormat => new(0, FixedTone: discoveryTone);
+
+    private FrameFormat StartupControl => new(0, FixedTone: NativeTone);
+
+    private bool PasswordRequired => (offerFlags & PasswordFlag) != 0;
+
+    private byte AdvertisedCeiling => Enhanced ? localCeiling : Math.Min(localCeiling, ModemProfile.LegacyCeiling);
+
+    public Task SetListeningAsync(bool enabled, string password, byte maxProfile) => Submit(() =>
+    {
+        if (step is not (Step.Idle or Step.Listening or Step.Linger))
+            throw new InvalidOperationException("请等待当前音频会话结束。");
+        SetOptions(password, maxProfile);
+        listen = enabled;
+        Reset();
+        return Task.CompletedTask;
+    });
+
+    public Task DialAsync(string inboundPassword, string remotePassword, byte maxProfile) => Submit(async () =>
+    {
+        if (step is not (Step.Idle or Step.Listening or Step.Linger))
+            throw new InvalidOperationException("当前已有音频会话。");
+        SetOptions(inboundPassword, maxProfile);
+        Reset();
+        caller = true;
+        discoveryTone = supportFixedTone;
+        callerId = Wire.FreshId();
+        outgoingPassword = remotePassword;
+        Set(Step.Discovery, Phase.Discovering, "正在广播呼叫并收集空闲应答");
+        await BroadcastAsync().ConfigureAwait(false);
+    });
+
+    public Task CloseAsync() => Submit(async () =>
+    {
+        if (step == Step.Active)
+        {
+            closeWanted = true;
+            ClosingStatus();
+            WakeCaller();
+        }
+        else if (step is not (Step.Idle or Step.Listening or Step.Linger))
+        {
+            try
+            {
+                await PauseAsync(Guard).ConfigureAwait(false);
+                if (caller)
+                    await SendPlainAsync(Wire.Kind.Cancel, 0, []).ConfigureAwait(false);
+                else
+                    await SendPlainAsync(Wire.Kind.Reject, answererId, [0]).ConfigureAwait(false);
+            }
+            finally
+            {
+                Reset("已取消连接");
+            }
+        }
+    });
+
+    public Task QueueAsync(MessageStore.TextMessage message) => Submit(() =>
+    {
+        if (step != Step.Active || phase != Phase.Online)
+            throw new InvalidOperationException("请先建立音频连接。关闭期间暂停接收新消息。");
+        transfer!.Enqueue(message);
+        MessageChanged?.Invoke(message, "待确认");
+        Publish();
+        WakeCaller();
+        return Task.CompletedTask;
+    });
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) != 0)
+            return;
+
+        audio.Input -= AppendInput;
+        audio.Faulted -= AudioFailed;
+        receiver.Received -= FrameReceived;
+        await timer.DisposeAsync().ConfigureAwait(false);
+        await stop.CancelAsync().ConfigureAwait(false);
+        jobs.Writer.TryComplete();
+        await worker.ConfigureAwait(false);
+        stop.Dispose();
+    }
+
+    private void AppendInput(ReadOnlyMemory<float> data) => receiver.Push(data.Span);
+
+    private void FrameReceived(AcousticReceiver.Frame frame)
+    {
+        if (frame.Packet is not null)
+            jobs.Writer.TryWrite(() => ProcessFrameAsync(frame));
+    }
+
+    private void AudioFailed(Exception exception) => jobs.Writer.TryWrite(() =>
+    {
+        listen = false;
+        Reset(failure: $"音频设备中断。{exception.Message}");
+        return Task.CompletedTask;
+    });
+
+    private void EnqueueTick()
+    {
+        if (Interlocked.Exchange(ref ticking, 1) != 0)
+            return;
+        jobs.Writer.TryWrite(async () =>
+        {
+            try
+            {
+                await TickAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                Volatile.Write(ref ticking, 0);
+            }
+        });
+    }
+
+    private Task Submit(Func<Task> action)
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!jobs.Writer.TryWrite(async () =>
+        {
+            try
+            {
+                stop.Token.ThrowIfCancellationRequested();
+                await action().ConfigureAwait(false);
+                completion.TrySetResult();
+            }
+            catch (Exception exception)
+            {
+                completion.TrySetException(exception);
+                if (exception is not InvalidOperationException)
+                    throw;
+            }
+        }))
+            completion.TrySetException(new ObjectDisposedException(nameof(AcousticSession)));
+        return completion.Task;
+    }
+
+    private async Task WorkAsync()
+    {
+        await foreach (Func<Task> job in jobs.Reader.ReadAllAsync().ConfigureAwait(false))
+        {
+            try
+            {
+                await job().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            {
+            }
+            catch (Exception exception)
+            {
+                Reset(failure: $"音频会话中断。{exception.Message}");
+            }
+        }
+
+        Reset();
+    }
+
+    private async Task TickAsync()
+    {
+        long now = Now;
+        Publish();
+        switch (step)
+        {
+            case Step.Discovery when now >= due:
+                if (++round < DiscoveryRounds || (!discoveryTone && round == DiscoveryRounds && offers.Count == 0))
+                    await BroadcastAsync().ConfigureAwait(false);
+                else if (discoveryTone && offers.Count == 0)
+                {
+                    discoveryTone = false;
+                    round = 0;
+                    Set(Step.Discovery, Phase.Discovering, "固定载波未收到应答，正在用兼容方式查找对端");
+                    await BroadcastAsync().ConfigureAwait(false);
+                }
+                else
+                    await SelectAsync().ConfigureAwait(false);
+                break;
+            case Step.Offered when now >= expires:
+            case Step.WaitConfirm or Step.WaitMeasure or Step.WaitConfigure or Step.AwaitFirst when now >= expires:
+                Reset(failure: "对端已停止协商或音频通道超时。");
+                break;
+            case Step.Offered when now >= due:
+                due = long.MaxValue;
+                await SendPlainAsync(Wire.Kind.Offer, answererId, [(byte)offeredRound, offerFlags]).ConfigureAwait(false);
+                break;
+            case Step.WaitKey or Step.WaitConfirmed or Step.WaitReport or Step.WaitReady when now >= due:
+                if (attempts >= 3)
+                {
+                    Reset(failure: "协商超时。请检查两个方向的音频路径。");
+                    break;
+                }
+
+                retries++;
+                await SendHandshakeAsync().ConfigureAwait(false);
+                break;
+            case Step.FirstPoll or Step.Active when caller && now >= due:
+                await PollAsync().ConfigureAwait(false);
+                break;
+            case Step.Active when !caller && now - lastContact > PeerSilence:
+                Reset(failure: "对端已失联，未完成协商关闭。");
+                break;
+            case Step.Linger when now >= expires:
+                Reset("双方已确认关闭");
+                break;
+        }
+    }
+
+    private async Task ProcessFrameAsync(AcousticReceiver.Frame frame)
+    {
+        if (frame.Format.FixedTone && !supportFixedTone)
+            return;
+        byte[] packet = frame.Packet!;
+        var kind = (Wire.Kind)(packet[0] & 0x7f);
+        if (kind < Wire.Kind.Confirm && (packet[0] & Wire.Direction) == 0)
+        {
+            if (frame.Profile == 0 && packet.Length >= Wire.PairHeader)
+                await ProcessPlainAsync(kind, packet, frame).ConfigureAwait(false);
+            return;
+        }
+
+        if (cipher is null || !cipher.IsIncoming(packet))
+            return;
+
+        if (!cipher.TryOpen(packet, out byte[] body))
+        {
+            if (step == Step.WaitConfirm && kind == Wire.Kind.Confirm)
+                await RejectAuthenticationAsync(frame.Format.FixedTone).ConfigureAwait(false);
+            return;
+        }
+
+        Observe(frame);
+        await ProcessSecureAsync(kind, body, frame).ConfigureAwait(false);
+    }
+
+    private async Task ProcessPlainAsync(Wire.Kind kind, byte[] packet, AcousticReceiver.Frame frame)
+    {
+        ulong from = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(packet.AsSpan(1));
+        ulong to = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(packet.AsSpan(9));
+        byte[] body = packet[Wire.PairHeader..];
+        if (kind == Wire.Kind.Call && from != 0 && body.Length == 1 && body[0] <= DiscoveryRounds
+            && Now >= nextIncomingCall)
+        {
+            if (step is Step.Listening || (step == Step.Linger && listen)
+                || (step == Step.Discovery && from < callerId))
+            {
+                Reset();
+                callerId = from;
+                answererId = Wire.FreshId();
+                discoveryTone = frame.Format.FixedTone;
+                offerFlags = incomingPassword.Length > 0 ? PasswordFlag : (byte)0;
+                Set(Step.Offered, Phase.Discovering, "收到呼叫，等待应答时隙及对端确认");
+            }
+
+            if (step == Step.Offered && from == callerId && discoveryTone && !frame.Format.FixedTone)
+            {
+                discoveryTone = false;
+                offeredRound = -1;
+                offerFlags &= unchecked((byte)~ToneFlag);
+            }
+
+            if (step == Step.Offered && from == callerId && discoveryTone == frame.Format.FixedTone && body[0] > offeredRound)
+            {
+                offeredRound = body[0];
+                if (supportV34 && to == Wire.V34Discovery)
+                    offerFlags |= V34Flag;
+                if ((offerFlags & V34Flag) != 0 && discoveryTone)
+                    offerFlags |= ToneFlag;
+                int slot = DiscoverySlot(from, answererId, offeredRound);
+                due = to == answererId ? long.MaxValue : Now + 460 + slot * OfferSlotLength();
+                expires = Now + 26_000;
+                Observe(frame);
+            }
+
+            return;
+        }
+
+        if (from != callerId || callerId == 0 || InLink)
+            return;
+
+        if (kind == Wire.Kind.Offer && caller && to is not (0 or Wire.V34Discovery) && body.Length == 2
+            && ValidOffer(body[1], frame.Format.FixedTone) && (step != Step.Discovery || frame.Format.FixedTone == discoveryTone)
+            && body[0] <= round && step is Step.Discovery or Step.WaitKey or Step.WaitConfirmed or Step.WaitReport or Step.WaitReady or Step.FirstPoll)
+        {
+            offers.TryAdd(to, body[1]);
+            Observe(frame);
+            if (offers.Count > 1)
+            {
+                const string Multiple = "检测到多个通信目标，无法确认连接。";
+                error = Multiple;
+                Publish();
+                await PauseAsync(Guard).ConfigureAwait(false);
+                await SendPlainAsync(Wire.Kind.Cancel, 0, []).ConfigureAwait(false);
+                Reset(failure: Multiple);
+            }
+
+            return;
+        }
+
+        if (kind == Wire.Kind.Cancel && !caller && to == 0 && body.Length == 0)
+        {
+            Reset("发起方取消了连接");
+            return;
+        }
+
+        if (to != answererId || answererId == 0)
+            return;
+
+        if (kind == Wire.Kind.Reject && caller && body.Length == 1)
+        {
+            Reset(failure: body[0] == 1 ? "连接口令不匹配或对端未通过密钥验证。" : "对端结束了协商。");
+            return;
+        }
+
+        if (body.Length != 2 + KeyAgreement.PublicSize || body[0] >= ModemProfile.All.Count || body[1] != offerFlags)
+            return;
+
+        if (kind == Wire.Kind.Select && !caller && step is Step.Offered or Step.WaitConfirm)
+        {
+            bool first = step == Step.Offered;
+            if (first)
+            {
+                selection = packet;
+                commonCeiling = Math.Min(AdvertisedCeiling, body[0]);
+                using var keys = new KeyAgreement(false, callerId, answererId, incomingPassword);
+                keyPacket = Wire.Plain(Wire.Kind.Key, callerId, answererId, [AdvertisedCeiling, offerFlags, ..keys.Public]);
+                cipher = keys.Complete(body.AsSpan(2), selection, keyPacket);
+                Set(Step.WaitConfirm, Phase.Authenticating, "交换密钥，等待发起方确认");
+            }
+            else if (!packet.AsSpan().SequenceEqual(selection))
+            {
+                return;
+            }
+
+            expires = Now + 32_000;
+            Observe(frame);
+            await PauseAsync(Guard).ConfigureAwait(false);
+            FrameFormat format = new(0, Enhanced && first ? FrameFormat.Signal.AnswerTone : FrameFormat.Signal.Legacy,
+                FixedTone: NativeTone && frame.Format.FixedTone);
+            await SendAsync(keyPacket!, format).ConfigureAwait(false);
+        }
+        else if (kind == Wire.Kind.Key && caller && step == Step.WaitKey)
+        {
+            commonCeiling = Math.Min(AdvertisedCeiling, body[0]);
+            detectedAnswer = Enhanced && frame.DetectedAnswer;
+            cipher = agreement!.Complete(body.AsSpan(2), selection!, packet);
+            agreement.Dispose();
+            agreement = null;
+            attempts = 0;
+            Set(Step.WaitConfirmed, Phase.Authenticating, detectedAnswer
+                ? "已识别 V.8 应答音，等待密钥验证与线路探测" : "验证双方持有相同的会话密钥");
+            Observe(frame);
+            await PauseAsync(Guard).ConfigureAwait(false);
+            await SendHandshakeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task ProcessSecureAsync(Wire.Kind kind, byte[] body, AcousticReceiver.Frame frame)
+    {
+        switch (kind)
+        {
+            case Wire.Kind.Confirm when !caller && step is Step.WaitConfirm or Step.WaitMeasure:
+                if (!cipher!.Verify(body))
+                {
+                    await RejectAuthenticationAsync(frame.Format.FixedTone).ConfigureAwait(false);
+                    break;
+                }
+
+                bool lineReceived = Enhanced && frame.Format.SignalKind == FrameFormat.Signal.CallerLine;
+                if (lineReceived && frame.MeasuredLine)
+                    rxLinePlan = frame.LinePlan;
+                Set(Step.WaitMeasure, Phase.Probing, lineReceived && frame.MeasuredLine
+                    ? "已测量来向 L1/L2，发送反向线路探测" : "密钥已确认，等待对端训练");
+                expires = Now + 42_000;
+                await PauseAsync(Guard).ConfigureAwait(false);
+                byte[] confirmation = Enhanced ? [.. cipher.Proof, rxLinePlan] : cipher.Proof.ToArray();
+                FrameFormat answerFormat = lineReceived ? LineFormat(true, frame.Format.Differential, frame.Format.FixedTone)
+                    : new FrameFormat(0, FixedTone: frame.Format.FixedTone);
+                await SendSecureAsync(Wire.Kind.Confirmed, confirmation, answerFormat).ConfigureAwait(false);
+                break;
+            case Wire.Kind.Confirmed when caller && step == Step.WaitConfirmed:
+                var proof = body.AsMemory();
+                if (Enhanced && body.Length == cipher!.Proof.Length + 1 && V34Signals.ValidPlan(body[^1]))
+                {
+                    proof = proof[..^1];
+                    txLinePlan = body[^1];
+                    rxLinePlan = frame.MeasuredLine && frame.Format.SignalKind == FrameFormat.Signal.AnswerLine
+                        ? frame.LinePlan : V34Signals.DefaultPlan;
+                }
+                else if (Enhanced)
+                {
+                    break;
+                }
+
+                if (!cipher!.Verify(proof.Span))
+                {
+                    Reset(failure: "未能确认对端的会话密钥。");
+                    break;
+                }
+
+                attempts = 0;
+                Set(Step.WaitReport, Phase.Probing, Enhanced
+                    ? "正在交换 PP/TRN 训练样本并测量可用档位" : "正在双向探测载波与可用速率");
+                await PauseAsync(Guard).ConfigureAwait(false);
+                await SendHandshakeAsync().ConfigureAwait(false);
+                break;
+            case Wire.Kind.Probe when step is Step.WaitMeasure or Step.WaitReport or Step.WaitConfigure:
+                if (ProbeFormats(caller, rxLinePlan).Contains(frame.Format)
+                    && frame.Impairment <= ModemProfile.All[frame.Profile].TrainingLimit
+                    && body.AsSpan().SequenceEqual(Wire.ProbeData(frame.Profile)))
+                    probeErrors[frame.Format] = Math.Min(frame.Impairment, probeErrors.GetValueOrDefault(frame.Format, double.PositiveInfinity));
+                break;
+            case Wire.Kind.Measure when !caller && step is Step.WaitMeasure or Step.WaitConfigure:
+                if (Enhanced ? body.Length != 2 || !V34Signals.ValidPlan(body[0]) || body[1] > 1 : body.Length != 0)
+                    break;
+                bool reportOnly = Enhanced && body[1] == 1 && step == Step.WaitConfigure && body[0] == txLinePlan;
+                txLinePlan = Enhanced ? body[0] : V34Signals.DefaultPlan;
+                Set(Step.WaitConfigure, Phase.Probing, reportOnly ? "正在重发线路测量报告" : "正在发送反向探测和接收质量报告");
+                await PauseAsync(Guard).ConfigureAwait(false);
+                if (!reportOnly)
+                    await SendProbesAsync().ConfigureAwait(false);
+                await SendSecureAsync(Wire.Kind.Report, MeasuredModes().Encode(Enhanced),
+                    new FrameFormat(0, FixedTone: frame.Format.FixedTone)).ConfigureAwait(false);
+                expires = Now + 45_000;
+                break;
+            case Wire.Kind.Report when caller && step == Step.WaitReport:
+                if (TrainedModes.Read(body, Enhanced, commonCeiling, txLinePlan) is not { } report)
+                    break;
+                SetModes(report, MeasuredModes());
+                attempts = 0;
+                Set(Step.WaitReady, Phase.Negotiating, "已选择双向调制档位，等待对端就绪");
+                await PauseAsync(Guard).ConfigureAwait(false);
+                await SendHandshakeAsync().ConfigureAwait(false);
+                break;
+            case Wire.Kind.Configure when !caller && step is Step.WaitConfigure or Step.AwaitFirst:
+                int size = Enhanced ? 2 : 1;
+                if (body.Length == 2 * size
+                    && TrainedModes.Read(body.AsSpan(0, size), Enhanced, commonCeiling, rxLinePlan) is { } incoming
+                    && TrainedModes.Read(body.AsSpan(size, size), Enhanced, commonCeiling, txLinePlan) is { } outgoing
+                    && HasTraining(incoming))
+                {
+                    SetModes(outgoing, incoming);
+                    Set(Step.AwaitFirst, Phase.Negotiating, "速率协商完成，等待首个加密数据回合");
+                    expires = Now + 52_000;
+                    await PauseAsync(Guard).ConfigureAwait(false);
+                    FrameFormat readyFormat = frame.Profile > 0 ? ControlFormat(txModes) : new FrameFormat(0, FixedTone: frame.Format.FixedTone);
+                    await SendSecureAsync(Wire.Kind.Ready, body, readyFormat).ConfigureAwait(false);
+                }
+
+                break;
+            case Wire.Kind.Ready when caller && step == Step.WaitReady:
+                if (body.AsSpan().SequenceEqual(Configuration()))
+                {
+                    BeginTransfer();
+                    attempts = 0;
+                    due = Now + Guard;
+                    Set(Step.FirstPoll, Phase.Negotiating, "双方已就绪，确认首个数据回合");
+                }
+
+                break;
+            case Wire.Kind.Poll when !caller && step is Step.AwaitFirst or Step.Active or Step.Linger:
+                if (Turn.Read(body) is { } poll && txModes.Has(poll.ReplyProfile) && IsDataFrame(frame))
+                    await AnswerPollAsync(poll, frame.Profile).ConfigureAwait(false);
+                break;
+            case Wire.Kind.Reply when caller && step is Step.FirstPoll or Step.Active:
+                if (Turn.Read(body) is { } reply && IsDataFrame(frame) && reply.Number == pendingTurn?.Number)
+                    AnswerReceived(reply, frame.Profile);
+                break;
+        }
+    }
+
+    private async Task BroadcastAsync()
+    {
+        // Once an answer is heard, it sits out the next sweep so a second answer can be heard alone.
+        ulong silent = offers.Count == 1 ? offers.Keys.Single() : supportV34 ? Wire.V34Discovery : 0;
+        await SendPlainAsync(Wire.Kind.Call, silent, [(byte)round]).ConfigureAwait(false);
+        due = Now + 460 + DiscoverySlots * OfferSlotLength() + 550;
+    }
+
+    private async Task SelectAsync()
+    {
+        if (offers.Count == 0)
+        {
+            Reset(failure: "未收到可解码的应答。请确认对端正在监听，并检查两个方向的音频。");
+            return;
+        }
+
+        (answererId, offerFlags) = offers.Single();
+        if (PasswordRequired && outgoingPassword.Length == 0)
+        {
+            await SendPlainAsync(Wire.Kind.Cancel, 0, []).ConfigureAwait(false);
+            Reset(failure: "对端要求连接口令。填写对端口令后重新建立连接。");
+            return;
+        }
+
+        agreement = new KeyAgreement(true, callerId, answererId, PasswordRequired ? outgoingPassword : string.Empty);
+        outgoingPassword = string.Empty;
+        selection = Wire.Plain(Wire.Kind.Select, callerId, answererId, [AdvertisedCeiling, offerFlags, ..agreement.Public]);
+        attempts = 0;
+        Set(Step.WaitKey, Phase.Authenticating, "已锁定一个应答方，正在交换密钥");
+        await SendHandshakeAsync().ConfigureAwait(false);
+    }
+
+    private async Task RejectAuthenticationAsync(bool fixedTone)
+    {
+        nextIncomingCall = Now + 2000;
+        await PauseAsync(Guard).ConfigureAwait(false);
+        await SendAsync(Wire.Plain(Wire.Kind.Reject, callerId, answererId, [1]), new FrameFormat(0, FixedTone: fixedTone)).ConfigureAwait(false);
+        Reset(failure: "来电口令未通过验证。");
+    }
+
+    private async Task SendHandshakeAsync()
+    {
+        attempts++;
+        switch (step)
+        {
+            case Step.WaitKey:
+                FrameFormat keyRequest = RetryControl();
+                await SendAsync(selection!, keyRequest).ConfigureAwait(false);
+                FrameFormat keyFormat = keyRequest with { SignalKind = Enhanced && attempts == 1
+                    ? FrameFormat.Signal.AnswerTone : FrameFormat.Signal.Legacy };
+                due = Now + AirTime(Wire.PairHeader + KeyAgreement.PublicSize + 2, keyFormat) + ResponseMargin;
+                break;
+            case Step.WaitConfirmed:
+                bool withLine = Enhanced && attempts < 3;
+                bool differential = detectedAnswer && commonCeiling > 0 && attempts == 1;
+                FrameFormat requestFormat = withLine ? LineFormat(false, differential, NativeTone) : RetryControl();
+                FrameFormat replyFormat = withLine ? LineFormat(true, differential, NativeTone) : requestFormat;
+                await SendSecureAsync(Wire.Kind.Confirm, cipher!.Proof.ToArray(), requestFormat).ConfigureAwait(false);
+                due = Now + AirTime(SecureOverhead + KeyAgreement.ProofSize + (Enhanced ? 1 : 0), replyFormat) + ResponseMargin;
+                break;
+            case Step.WaitReport:
+                bool replayReport = Enhanced && attempts == 2;
+                if (!replayReport)
+                    await SendProbesAsync().ConfigureAwait(false);
+                FrameFormat reportFormat = RetryControl();
+                await SendSecureAsync(Wire.Kind.Measure, Enhanced ? [rxLinePlan, replayReport ? (byte)1 : (byte)0] : [],
+                    reportFormat).ConfigureAwait(false);
+                int probeTime = ProbeFormats(true, rxLinePlan).Sum(format =>
+                    AirTime(SecureOverhead + Wire.ProbeData(format.Profile).Length, format) + (Enhanced ? PlaybackAllowance : 0));
+                due = Now + probeTime + AirTime(SecureOverhead + (Enhanced ? 2 : 1), reportFormat) + ResponseMargin
+                    + (Enhanced ? PlaybackAllowance : 0);
+                break;
+            case Step.WaitReady:
+                byte[] configured = Configuration();
+                FrameFormat configureFormat = attempts == 1 ? ControlFormat(txModes) : RetryControl();
+                await SendSecureAsync(Wire.Kind.Configure, configured, configureFormat).ConfigureAwait(false);
+                FrameFormat readyFormat = configureFormat.Profile > 0 ? ControlFormat(rxModes) : configureFormat;
+                due = Now + AirTime(SecureOverhead + configured.Length, readyFormat) + ResponseMargin
+                    + (Enhanced ? PlaybackAllowance : 0);
+                break;
+        }
+    }
+
+    private async Task SendProbesAsync()
+    {
+        foreach (FrameFormat format in ProbeFormats(!caller, txLinePlan))
+            await SendSecureAsync(Wire.Kind.Probe, Wire.ProbeData(format.Profile), format).ConfigureAwait(false);
+    }
+
+    private IEnumerable<FrameFormat> ProbeFormats(bool answerer, byte linePlan)
+    {
+        byte maximum = Enhanced ? V34Signals.Ceiling(commonCeiling, linePlan) : commonCeiling;
+        for (byte profile = 1; profile <= maximum; profile++)
+        {
+            yield return ProbeFormat(profile, answerer, alternate: false);
+            if (Enhanced && V34Signals.Alternate(ModemProfile.All[profile], linePlan))
+                yield return ProbeFormat(profile, answerer, alternate: true);
+        }
+    }
+
+    private FrameFormat ProbeFormat(byte profile, bool answerer, bool alternate)
+    {
+        if (!Enhanced)
+            return new FrameFormat(profile);
+
+        // Each distinct V.34 symbol rate and carrier gets one full training sequence. Subsequent probes validate the data burst.
+        FrameFormat.Signal signal = profile is 2 or 5
+            ? answerer ? FrameFormat.Signal.AnswerTraining : FrameFormat.Signal.CallerTraining
+            : FrameFormat.Signal.Data;
+        return new FrameFormat(profile, signal, alternate, FixedTone: NativeTone);
+    }
+
+    private TrainedModes MeasuredModes()
+    {
+        if (!Enhanced)
+            return TrainedModes.Legacy(probeErrors.Keys.Select(frame => frame.Profile).DefaultIfEmpty((byte)0).Max());
+
+        byte mask = 1;
+        byte alternates = 0;
+        for (byte profile = 1; profile <= commonCeiling; profile++)
+        {
+            bool primary = probeErrors.TryGetValue(ProbeFormat(profile, caller, alternate: false), out double standardError);
+            bool alternate = probeErrors.TryGetValue(ProbeFormat(profile, caller, alternate: true), out double alternateError);
+            if (primary || alternate)
+                mask |= (byte)(1 << profile);
+            if (alternate && (!primary || alternateError <= standardError))
+                alternates |= (byte)(1 << profile);
+        }
+
+        return new TrainedModes(mask, alternates);
+    }
+
+    private bool HasTraining(TrainedModes modes)
+    {
+        if (!Enhanced)
+            return modes.Highest <= MeasuredModes().Highest;
+        for (byte profile = 1; profile <= modes.Highest; profile++)
+        {
+            if (modes.Has(profile) && !probeErrors.ContainsKey(ProbeFormat(profile, caller, modes.Alternate(profile))))
+                return false;
+        }
+
+        return true;
+    }
+
+    private void SetModes(TrainedModes outgoing, TrainedModes incoming)
+    {
+        txModes = outgoing;
+        rxModes = incoming;
+        txProfile = outgoing.Highest;
+        rxProfile = incoming.Highest;
+    }
+
+    private bool IsDataFrame(AcousticReceiver.Frame frame) => rxModes.Has(frame.Profile)
+        && frame.Format == DataFormat(frame.Profile, rxModes);
+
+    private byte[] Configuration() => [.. txModes.Encode(Enhanced), .. rxModes.Encode(Enhanced)];
+
+    private void BeginTransfer()
+    {
+        transfer = new TextTransfer(store);
+        transfer.Delivered += message => MessageChanged?.Invoke(message, "已送达");
+        transfer.Arrived += message => MessageChanged?.Invoke(message, "已接收");
+        transfer.Failed += message => MessageChanged?.Invoke(message, "发送未完成");
+    }
+
+    private async Task PollAsync()
+    {
+        if (pendingTurn is not null)
+        {
+            if (++attempts > 6)
+            {
+                Reset(failure: phase == Phase.Closing ? "对端未能确认关闭，音频通道已中断。" : "连续重传未获应答，音频通道已中断。");
+                return;
+            }
+
+            retries++;
+            stableTurns = 0;
+            txProfile = txModes.AtMost(FallBack(txProfile));
+            rxProfile = rxModes.AtMost(FallBack(rxProfile));
+            pendingTurn = pendingTurn with { ReplyProfile = rxProfile };
+        }
+        else
+        {
+            byte[] chunk = transfer!.Next(ModemProfile.All[txProfile].PayloadBytes);
+            Turn.Flags state = LocalFlags();
+            if (phase == Phase.Closing && ClosingReady())
+                state |= closeConfirmed ? Turn.Flags.Release : Turn.Flags.Finish;
+            pendingTurn = new Turn(nextTurn, transfer.Acknowledgment, state, rxProfile, chunk);
+            expectedReplyCapacity = ModemProfile.All[rxProfile].PayloadBytes;
+            attempts = 0;
+        }
+
+        Publish();
+        await SendSecureAsync(Wire.Kind.Poll, pendingTurn.Encode(), DataFormat(txProfile, txModes)).ConfigureAwait(false);
+        due = Now + AirTime(ExchangeOverhead + expectedReplyCapacity, DataFormat(rxProfile, rxModes)) + ResponseMargin
+            + (Enhanced ? PlaybackAllowance : 0);
+    }
+
+    private async Task AnswerPollAsync(Turn poll, byte profile)
+    {
+        if (step == Step.Linger && poll.Number != lastReply?.Number)
+            return;
+
+        ulong previous = lastReply?.Number ?? 0;
+        if (poll.Number == 0 || poll.Number < previous || poll.Number - previous > 1)
+            return;
+        if (step == Step.AwaitFirst)
+        {
+            BeginTransfer();
+            Set(Step.Active, Phase.Online, "双向音频通道已建立");
+        }
+
+        lastContact = Now;
+        txProfile = poll.ReplyProfile;
+        rxProfile = profile;
+        if (poll.Number != previous)
+        {
+            Apply(poll);
+            bool release = poll.State.HasFlag(Turn.Flags.Release) && closeConfirmed && ClosingReady();
+            if (poll.State.HasFlag(Turn.Flags.Finish) && ClosingReady())
+                closeConfirmed = true;
+
+            byte[] chunk = transfer!.Next(ModemProfile.All[txProfile].PayloadBytes);
+            Turn.Flags state = LocalFlags();
+            if (release)
+                state |= Turn.Flags.Release;
+            else if (closeConfirmed && ClosingReady())
+                state |= Turn.Flags.Finish;
+            lastReply = new Turn(poll.Number, transfer.Acknowledgment, state, rxProfile, chunk);
+        }
+
+        await PauseAsync(Guard).ConfigureAwait(false);
+        await SendSecureAsync(Wire.Kind.Reply, lastReply!.Encode(), DataFormat(txProfile, txModes)).ConfigureAwait(false);
+        if (lastReply.State.HasFlag(Turn.Flags.Release))
+        {
+            expires = Now + 32_000;
+            if (step != Step.Linger)
+            {
+                Set(Step.Linger, listen ? Phase.Listening : Phase.Idle, "双方已确认关闭");
+                transfer?.Dispose();
+                transfer = null;
+            }
+        }
+
+        Publish();
+    }
+
+    private void AnswerReceived(Turn reply, byte profile)
+    {
+        Turn request = pendingTurn!;
+        pendingTurn = null;
+        lastContact = Now;
+        // A reply at the original higher rate confirms the earlier poll was received before the retry.
+        if (Enhanced && profile > request.ReplyProfile && reply.ReplyProfile > txProfile && txModes.Has(reply.ReplyProfile))
+            txProfile = reply.ReplyProfile;
+        rxProfile = profile;
+        if (step == Step.FirstPoll)
+            Set(Step.Active, Phase.Online, "双向音频通道已建立");
+
+        Apply(reply);
+        if (request.State.HasFlag(Turn.Flags.Release) && reply.State.HasFlag(Turn.Flags.Release) && ClosingReady())
+        {
+            Reset("双方已确认关闭");
+            return;
+        }
+
+        if (request.State.HasFlag(Turn.Flags.Finish) && reply.State.HasFlag(Turn.Flags.Finish) && ClosingReady())
+            closeConfirmed = true;
+
+        if (attempts == 0 && (request.Chunk.Length > 0 || reply.Chunk.Length > 0) && ++stableTurns >= 5)
+        {
+            txProfile = txModes.Next(txProfile);
+            if (impairment <= ModemProfile.All[rxProfile].TrainingLimit)
+                rxProfile = rxModes.Next(rxProfile);
+            stableTurns = 0;
+        }
+
+        nextTurn = checked(nextTurn + 1);
+        due = Now + (transfer!.Queued != 0 || peerQueued || phase == Phase.Closing ? Guard : KeepAlive);
+        Publish();
+    }
+
+    private void Apply(Turn turn)
+    {
+        int sent = transfer!.Confirm(turn.Acknowledgment);
+        int received = transfer.Accept(turn.Chunk);
+        if (sent != 0 || received != 0)
+            throughput.Enqueue((Now, sent, received));
+        peerClosing |= turn.State.HasFlag(Turn.Flags.Closing);
+        peerDrained = turn.State.HasFlag(Turn.Flags.Drained);
+        peerQueued = turn.State.HasFlag(Turn.Flags.Queued);
+        if (closeWanted || peerClosing)
+            ClosingStatus();
+    }
+
+    private bool ClosingReady() => peerClosing && peerDrained && transfer is { Queued: 0, IncomingIncomplete: false };
+
+    private Turn.Flags LocalFlags()
+    {
+        Turn.Flags flags = closeWanted || peerClosing ? Turn.Flags.Closing : Turn.Flags.None;
+        return flags | (transfer!.Queued > 0 ? Turn.Flags.Queued : Turn.Flags.Drained);
+    }
+
+    private void ClosingStatus() => Set(Step.Active, Phase.Closing,
+        ClosingReady() ? "等待双方确认释放通道" : "正在排空消息并交换关闭意向");
+
+    private void WakeCaller()
+    {
+        if (caller && pendingTurn is null)
+            due = Math.Min(due, Now + Guard);
+    }
+
+    private void Observe(AcousticReceiver.Frame frame)
+    {
+        impairment = impairment.HasValue ? impairment * 0.68 + frame.Impairment * 0.32 : frame.Impairment;
+        corrections += frame.CorrectedBits;
+    }
+
+    private FrameFormat DataFormat(byte profile, TrainedModes modes) => Enhanced && profile > 0
+        ? new FrameFormat(profile, FrameFormat.Signal.Data, modes.Alternate(profile), FixedTone: NativeTone) : new FrameFormat(profile);
+
+    private FrameFormat ControlFormat(TrainedModes modes)
+    {
+        byte robustQam = modes.Next(0);
+        return Enhanced && robustQam is 1 or 2 ? DataFormat(robustQam, modes) : StartupControl;
+    }
+
+    private FrameFormat RetryControl() => attempts < 3 ? StartupControl : default;
+
+    private bool ValidOffer(byte flags, bool fixedTone)
+    {
+        byte supported = (byte)(PasswordFlag | (supportV34 ? V34Flag : 0) | (supportFixedTone ? ToneFlag : 0));
+        return (flags & ~supported) == 0 && ((flags & ToneFlag) != 0) == fixedTone
+            && (!fixedTone || (flags & V34Flag) != 0);
+    }
+
+    private static FrameFormat LineFormat(bool answerer, bool differential, bool fixedTone) => new(0,
+        answerer ? FrameFormat.Signal.AnswerLine : FrameFormat.Signal.CallerLine, Differential: differential, FixedTone: fixedTone);
+
+    private Task SendPlainAsync(Wire.Kind kind, ulong target, byte[] bytes) => SendAsync(Wire.Plain(kind, callerId, target, bytes), DiscoveryFormat);
+
+    private Task SendSecureAsync(Wire.Kind kind, byte[] bytes, FrameFormat format) => SendAsync(cipher!.Seal(kind, bytes), format);
+
+    private Task SendAsync(byte[] packet, FrameFormat format)
+    {
+        stop.Token.ThrowIfCancellationRequested();
+        return audio.PlayAsync(AcousticModem.Encode(packet, format), stop.Token);
+    }
+
+    private Task PauseAsync(int milliseconds) => Task.Delay(TimeSpan.FromMilliseconds(milliseconds), time, stop.Token);
+
+    private static int AirTime(int packetBytes, FrameFormat format) => (int)Math.Ceiling(1000.0 *
+        AcousticModem.WaveLength(packetBytes, format) / ModemProfile.SampleRate);
+
+    private int OfferSlotLength() => AirTime(Wire.PairHeader + 2, DiscoveryFormat) + SlotPadding;
+
+    private static int DiscoverySlot(ulong callerId, ulong answererId, int cycle)
+    {
+        ulong n = callerId ^ answererId ^ ((ulong)(cycle + 1) * 0x9e3779b97f4a7c15UL);
+        n ^= n >> 30;
+        n *= 0xbf58476d1ce4e5b9UL;
+        n ^= n >> 27;
+        n *= 0x94d049bb133111ebUL;
+        return (int)((n ^ (n >> 31)) % DiscoverySlots);
+    }
+
+    private static byte FallBack(byte profile) => profile switch { 6 or 5 => 4, 4 or 3 => 2, 2 => 1, _ => 0 };
+
+    private void SetOptions(string password, byte maxProfile)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(maxProfile, (byte)ModemProfile.All.Count);
+        incomingPassword = password;
+        localCeiling = maxProfile;
+    }
+
+    private void Reset(string? info = null, string? failure = null)
+    {
+        agreement?.Dispose();
+        cipher?.Dispose();
+        transfer?.Dispose();
+        agreement = null;
+        cipher = null;
+        transfer = null;
+        offers.Clear();
+        probeErrors.Clear();
+        throughput.Clear();
+        caller = false;
+        discoveryTone = false;
+        callerId = answererId = 0;
+        outgoingPassword = string.Empty;
+        offerFlags = commonCeiling = txLinePlan = rxLinePlan = 0;
+        detectedAnswer = false;
+        SetModes(TrainedModes.Fsk, TrainedModes.Fsk);
+        offeredRound = -1;
+        round = attempts = stableTurns = corrections = retries = 0;
+        impairment = null;
+        selection = keyPacket = null;
+        pendingTurn = lastReply = null;
+        nextTurn = 1;
+        closeWanted = peerClosing = peerDrained = peerQueued = closeConfirmed = false;
+        error = failure;
+        Set(listen ? Step.Listening : Step.Idle, listen ? Phase.Listening : Phase.Idle,
+            info ?? (listen ? "已开启监听，等待空闲呼叫" : "音频通道待命"));
+    }
+
+    private void Set(Step newStep, Phase newPhase, string message)
+    {
+        step = newStep;
+        phase = newPhase;
+        detail = message;
+        Publish();
+    }
+
+    private void Publish()
+    {
+        long now = Now;
+        while (throughput.TryPeek(out var entry) && now - entry.Time > 10_000)
+            throughput.Dequeue();
+
+        bool visibleLink = phase is Phase.Online or Phase.Closing;
+        var next = new LinkStatus(phase, detail, txProfile, rxProfile, impairment,
+            visibleLink ? throughput.Sum(entry => (double)entry.Sent * 0.8) : 0,
+            visibleLink ? throughput.Sum(entry => (double)entry.Received * 0.8) : 0,
+            corrections, retries, transfer?.Queued ?? 0, visibleLink ? cipher?.Fingerprint : null,
+            visibleLink && PasswordRequired, error)
+        {
+            TransmitCarrierHz = visibleLink && txProfile > 0 ? ModemProfile.All[txProfile].CarrierHz(txModes.Alternate(txProfile)) : 0,
+            ReceiveCarrierHz = visibleLink && rxProfile > 0 ? ModemProfile.All[rxProfile].CarrierHz(rxModes.Alternate(rxProfile)) : 0,
+        };
+        if (next == status)
+            return;
+        Volatile.Write(ref status, next);
+        StatusChanged?.Invoke(next);
+    }
+
+    private enum Step
+    {
+        Idle,
+        Listening,
+        Discovery,
+        Offered,
+        WaitKey,
+        WaitConfirm,
+        WaitConfirmed,
+        WaitMeasure,
+        WaitReport,
+        WaitConfigure,
+        WaitReady,
+        AwaitFirst,
+        FirstPoll,
+        Active,
+        Linger,
+    }
+}

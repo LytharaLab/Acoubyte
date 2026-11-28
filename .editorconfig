@@ -1,0 +1,14 @@
+root = true
+
+[*.cs]
+# 禁用其他分析器的默认诊断（可选）
+dotnet_analyzer_diagnostic.severity = none
+
+# 一个文件只能包含一个顶级类型
+dotnet_diagnostic.SA1402.severity = error
+
+# 一个文件只能包含一个命名空间
+dotnet_diagnostic.SA1403.severity = error
+
+# 文件名必须与类型名匹配
+dotnet_diagnostic.SA1649.severity = error
