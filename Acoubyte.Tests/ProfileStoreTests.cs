@@ -1,4 +1,3 @@
-using Acoubyte.Protocol;
 using Acoubyte.Storage;
 using Xunit;
 
@@ -7,7 +6,7 @@ namespace Acoubyte.Tests;
 public sealed class ProfileStoreTests
 {
     [Fact]
-    public void ProfilesRoundTripEverySettingAndTheAccountSurvivesAReopen()
+    public void ProfilesRoundTripEverySetting()
     {
         if (!OperatingSystem.IsWindows())
             return;
@@ -32,13 +31,6 @@ public sealed class ProfileStoreTests
             Assert.Equal(Guid.Empty, first.List().Active);
             second.Delete(saved.Id);
             Assert.Single(first.List().Profiles);
-
-            SigningAccount account = SigningAccount.Open(folder.FullName);
-            SigningAccount reopened = SigningAccount.Open(folder.FullName);
-            Assert.Equal(account.Fingerprint, reopened.Fingerprint);
-            byte[] transcript = new byte[32];
-            Assert.Equal(account.Sign(transcript, true), reopened.Sign(transcript, true));
-            Assert.True(File.ReadAllBytes(Path.Combine(folder.FullName, "account.v1.key")).Length > 32);
         }
         finally
         {

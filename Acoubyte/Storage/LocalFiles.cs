@@ -10,7 +10,7 @@ internal static class LocalFiles
 
     public static string Root { get; } = Path.GetFullPath(
         Environment.GetEnvironmentVariable("ACOUBYTE_DATA_DIR") is { Length: > 0 } custom
-            ? custom : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Acoubyte"));
+            ? custom : Path.Combine(Environment.CurrentDirectory, "AcoubyteData"));
 
     public static T Read<T>(string path)
     {

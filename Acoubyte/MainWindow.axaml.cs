@@ -165,10 +165,10 @@ public sealed partial class MainWindow : Window
         if (InputDevice.SelectedItem is not WasapiDuplex.Endpoint input || OutputDevice.SelectedItem is not WasapiDuplex.Endpoint output)
             throw new InvalidOperationException("请分别选择输入和输出设备。");
 
-        account ??= SigningAccount.Open(LocalFiles.Root);
+        account ??= accountStore.Open();
         WasapiDuplex device = await Task.Run(() => new WasapiDuplex(input, output));
         audio = device;
-        var current = new AcousticSession(device, store, null, supportV34: true, account: account, archive: archive);
+        var current = new AcousticSession(device, store, null, supportV34: true, account: account.Signing, archive: archive);
         link = current;
         device.Faulted += exception => Dispatcher.UIThread.Post(() => AudioFault(device, exception));
         current.StatusChanged += snapshot => Dispatcher.UIThread.Post(() =>

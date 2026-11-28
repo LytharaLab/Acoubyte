@@ -10,9 +10,10 @@ namespace Acoubyte;
 public sealed partial class MainWindow
 {
     private readonly ProfileStore profileStore = new(LocalFiles.Root);
+    private readonly AccountStore accountStore = new(LocalFiles.Root);
     private ProfileStore.Summary activeProfile = new(Guid.Empty, "默认");
     private ProfileStore.Settings settings = new();
-    private SigningAccount? account;
+    private AccountStore.Account? account;
     private WasapiOutputMonitor? monitor;
 
     private void LoadStartupSettings()
@@ -91,8 +92,14 @@ public sealed partial class MainWindow
 
     private async void LocalAccountClicked(object? sender, RoutedEventArgs args) => await OperateAsync(async () =>
     {
-        account ??= SigningAccount.Open(LocalFiles.Root);
-        await new AccountWindow(account.Fingerprint, account.PublicKey).ShowDialog(this);
+        account ??= accountStore.Open();
+        var dialog = new AccountWindow(accountStore, account, canChange: !listening && !state.Busy);
+        await dialog.ShowDialog(this);
+        if (dialog.Account is not { } current)
+            return;
+        account = current;
+        if (dialog.AccountChanged)
+            await CloseAudioAsync();
     });
 
     private string? ExpectedFingerprint()

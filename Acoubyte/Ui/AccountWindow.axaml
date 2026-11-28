@@ -1,6 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        x:Class="Acoubyte.Ui.AccountWindow" Width="560" SizeToContent="Height"
+        x:Class="Acoubyte.Ui.AccountWindow" Width="580" SizeToContent="Height"
         CanResize="False" WindowStartupLocation="CenterOwner">
     <StackPanel Margin="20" Spacing="9">
         <TextBlock x:Name="Summary" Classes="section" TextWrapping="Wrap" />
@@ -11,6 +11,44 @@
         </Grid>
         <TextBlock Text="Ed25519 公钥" Classes="muted" />
         <TextBox x:Name="PublicKeyValue" IsReadOnly="True" FontFamily="Consolas" AutomationProperties.Name="公钥" />
+        <StackPanel x:Name="LocalDetails" Spacing="8" IsVisible="False">
+            <Border Height="1" Background="{StaticResource LineBrush}" Margin="0,4" />
+            <Grid ColumnDefinitions="*,Auto">
+                <StackPanel Spacing="2">
+                    <TextBlock Text="账号种子" Classes="muted" />
+                    <TextBlock x:Name="SeedSource" Classes="quiet" TextWrapping="Wrap" />
+                </StackPanel>
+                <Button Grid.Column="1" x:Name="RevealSeedButton" Content="显示" Classes="small link"
+                        Click="RevealSeedClicked" VerticalAlignment="Center" />
+            </Grid>
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <TextBox x:Name="SeedValue" IsReadOnly="True" PasswordChar="●" FontFamily="Consolas" FontSize="11"
+                         AutomationProperties.Name="账号种子" />
+                <Button Grid.Column="1" Content="复制种子" Click="CopySeedClicked" />
+            </Grid>
+            <TextBlock Text="种子等同账号私钥。获得种子的人可以冒充此账号，请只在可信设备上保存和粘贴。"
+                       Classes="muted" FontSize="12" TextWrapping="Wrap" />
+            <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+                <Button x:Name="ChangeSeedButton" Content="更换种子…" Click="ChangeSeedClicked" HorizontalAlignment="Stretch" />
+                <Button Grid.Column="1" x:Name="ResetSeedButton" Content="恢复本机默认" Classes="danger"
+                        Click="ResetSeedClicked" HorizontalAlignment="Stretch" />
+            </Grid>
+            <TextBlock x:Name="SeedHint" Classes="quiet" TextWrapping="Wrap" />
+            <Border x:Name="ChangePanel" IsVisible="False" Background="{StaticResource FieldBrush}"
+                    BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="8" Padding="12">
+                <StackPanel Spacing="8">
+                    <TextBlock Text="更换账号种子" Classes="section" />
+                    <TextBlock Text="更换后账号指纹和公钥会立即改变。已保存的会话和对端核对结果不会迁移，对端必须重新核对新指纹。当前种子如果是自定义种子，更换后不会保留；如需保留请先复制备份。"
+                               Foreground="{StaticResource CautionBrush}" FontSize="12" TextWrapping="Wrap" />
+                    <TextBox x:Name="NewSeed" PlaceholderText="32 字节种子 · 64 位十六进制或 Base64"
+                             AutomationProperties.Name="新账号种子" MaxLength="128" />
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+                        <Button Content="取消" Click="CancelSeedClicked" />
+                        <Button Content="应用新种子" Classes="primary" Click="ApplySeedClicked" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </StackPanel>
         <StackPanel x:Name="PeerDetails" Spacing="9" IsVisible="False">
             <TextBlock Text="本次会话签名" Classes="muted" />
             <TextBox x:Name="SignatureValue" IsReadOnly="True" FontFamily="Consolas" TextWrapping="Wrap" AutomationProperties.Name="会话签名" />
