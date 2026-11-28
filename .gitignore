@@ -4,3 +4,16 @@ obj/
 riderModule.iml
 /_ReSharper.Caches/
 AcoubyteData/
+
+# IDE 与本地工具配置
+.idea/
+.vs/
+*.user
+*.suo
+*.DotSettings.user
+
+# 构建与测试产物
+TestResults/
+artifacts/
+publish/
+*.log

@@ -2,6 +2,15 @@
 
 Acoubyte 是基于 .NET 10 和 Avalonia 的 Windows 双向音频通信终端。两个实例通过窄带音频交换加密文本和文件，Acoubyte 本身直接使用音频设备。同一窗口同时显示输入频谱、输出频谱、会话状态、实际净速率、信号干扰估计、纠错和重传。
 
+![Acoubyte 主界面：输入与输出频谱、链路状态和文本会话](docs/screenshot.png)
+
+## 下载与运行
+
+从 [Releases](https://github.com/LytharaLab/Acoubyte/releases) 下载最新版本（当前 0.1.0）。运行需要 Windows 10/11 x64 和 [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0)。解压到可写目录后运行 `Acoubyte.exe`；配置、账号和会话默认写入该目录下的 `AcoubyteData`。
+
+> [!NOTE]
+> 构建产物尚未做代码签名，首次运行时 Windows SmartScreen 可能提示。请只从本仓库的 Releases 页面下载，并核对来源。
+
 ## 使用
 
 1. 为两端分别设置输入与输出。让 A 的输出进入 B 的输入，让 B 的输出进入 A 的输入。输入可以选麦克风、线路输入、虚拟音频线，或选带 `回采` 标记的扬声器端点作为输入。输出可以选任意可用 WASAPI 播放端点。
@@ -59,14 +68,20 @@ QPSK/QAM 使用根升余弦脉冲、复数均衡器及导频追踪。2400 Bd 可
 
 每次连接产生临时 P-256 密钥。配置来电口令时进行基于 SPAKE2 的口令认证。两端对当次密钥交换记录与各自的连接角色生成 Ed25519 签名，在完成账号验证后以 AES-256-GCM 逐帧认证和加密。长文本按 UTF-8 分段传输，无需预报总长度。附件携带文件名和大小，内容按原始字节传输。磁盘空间决定可传输的实际文件大小。[RFC 9382](https://www.rfc-editor.org/rfc/rfc9382.html) · [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032.html)
 
+## 安全
+
+账号种子以明文保存在数据目录的 `account.v1.json`，等同私钥，请按私钥保护整个数据目录；配置口令由 Windows DPAPI 绑定到当前 Windows 用户。安全问题和漏洞请按 [SECURITY.md](SECURITY.md) 中的私密渠道报告，不要公开提交 issue。
+
 ## 构建与本地验证
 
-需要 .NET 10 SDK。发布目录中包含应用所需的 DLL，保留目录结构后用 Windows x64 和 .NET 10 运行。
+需要 .NET 10 SDK。发布产物包含应用所需的 DLL，保留目录结构，在 Windows x64 上安装 .NET 10 Desktop Runtime 后运行。
 
 ```powershell
 dotnet build .\Acoubyte.sln -c Release
 dotnet publish .\Acoubyte\Acoubyte.csproj -c Release -r win-x64 --self-contained false
 ```
+
+发布产物默认依赖 .NET 10 Desktop Runtime；如需自包含部署，把 `--self-contained false` 改为 `true`。版本号由 `Acoubyte.csproj` 中的 `Version` 决定。
 
 默认测试包含使用本地 FFmpeg 和 `libopus` 的语音编解码模拟。只运行纯托管及 PCM 测试时可按标签过滤。
 
@@ -76,3 +91,7 @@ dotnet test .\Acoubyte.Tests\Acoubyte.Tests.csproj -c Release --filter 'Audio!=F
 ```
 
 仿真覆盖干净 PCM、G.711 μ-law 窄带及回声、噪声、时钟偏移、Opus 语音编解码、失帧回退、双端同时发送、长文本和协商关闭。Roblox、Discord 和手机通话的实际表现取决于各自的编解码和音频处理，当前验证范围是本地管道。
+
+## 许可证
+
+本项目以 [MIT 许可证](LICENSE) 发布，Copyright © 2026 LytharaLab。

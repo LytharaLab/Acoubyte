@@ -1,6 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        x:Class="Acoubyte.Ui.AccountWindow" Width="580" SizeToContent="Height"
+        x:Class="Acoubyte.Ui.AccountWindow" Icon="/Assets/acoubyte.ico" Width="580" SizeToContent="Height"
         CanResize="False" WindowStartupLocation="CenterOwner">
     <StackPanel Margin="20" Spacing="9">
         <TextBlock x:Name="Summary" Classes="section" TextWrapping="Wrap" />

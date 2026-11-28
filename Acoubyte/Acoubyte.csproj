@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
         <TargetFramework>net10.0</TargetFramework>
@@ -6,7 +6,22 @@
         <Nullable>enable</Nullable>
         <ImplicitUsings>enable</ImplicitUsings>
         <NoWarn>$(NoWarn);SA0001</NoWarn>
+
+        <Version>0.1.0</Version>
+        <Authors>LytharaLab</Authors>
+        <Company>LytharaLab</Company>
+        <Description>Windows 双向音频通信终端：通过窄带音频在两端之间加密传输文本和文件。</Description>
+        <Copyright>Copyright © 2026 LytharaLab</Copyright>
+        <PackageLicenseExpression>MIT</PackageLicenseExpression>
+        <PackageProjectUrl>https://github.com/LytharaLab/Acoubyte</PackageProjectUrl>
+        <RepositoryUrl>https://github.com/LytharaLab/Acoubyte</RepositoryUrl>
+        <RepositoryType>git</RepositoryType>
+        <ApplicationIcon>Assets\acoubyte.ico</ApplicationIcon>
     </PropertyGroup>
+
+    <ItemGroup>
+      <AvaloniaResource Include="Assets\**" />
+    </ItemGroup>
 
     <ItemGroup>
       <InternalsVisibleTo Include="Acoubyte.Tests" />
@@ -15,6 +30,7 @@
       <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
       <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.8" />
       <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+      <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.14" />
       <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="4.4.0" />
       <PackageReference Include="StyleCop.Analyzers" Version="1.4.47-beta">
         <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

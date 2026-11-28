@@ -1,6 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        x:Class="Acoubyte.Ui.ProfileWindow" Title="配置管理"
+        x:Class="Acoubyte.Ui.ProfileWindow" Title="配置管理" Icon="/Assets/acoubyte.ico"
         Width="460" SizeToContent="Height" CanResize="False" WindowStartupLocation="CenterOwner">
     <StackPanel Margin="20" Spacing="10">
         <TextBlock x:Name="ActiveLabel" Classes="section" TextWrapping="Wrap" />
