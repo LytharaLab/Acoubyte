@@ -32,15 +32,19 @@ public sealed partial class AcousticSession : IAsyncDisposable
     private readonly bool supportCancellation;
     private readonly bool supportFiles;
     private readonly bool supportBurst;
+    private readonly bool supportRescue;
     private readonly SigningAccount? account;
     private readonly ConversationArchive? archive;
     private readonly long started;
-    private readonly AcousticReceiver receiver = new();
+    private AcousticReceiver receiver;
     private readonly Channel<Func<Task>> jobs = Channel.CreateUnbounded<Func<Task>>(new UnboundedChannelOptions
     {
         SingleReader = true,
     });
     private readonly CancellationTokenSource stop = new();
+    private readonly object interruption = new();
+    private CancellationTokenSource operationStop;
+    private Task? forceCancel;
     private readonly ITimer timer;
     private readonly Task worker;
     private readonly Dictionary<ulong, byte> offers = new();
@@ -54,14 +58,15 @@ public sealed partial class AcousticSession : IAsyncDisposable
     private Step step;
     private bool listen;
     private bool caller;
-    private bool discoveryTone;
+    private FrameFormat discoveryFormat;
+    private bool rescueHandshake;
     private string incomingPassword = string.Empty;
     private string outgoingPassword = string.Empty;
     private string? expectedPeer;
     private PeerProof? peer;
     private Guid? conversationId;
     private IDisposable? conversationLease;
-    private byte localCeiling = (byte)(ModemProfile.All.Count - 1);
+    private byte localCeiling = ModemProfile.Fastest;
     private byte commonCeiling;
     private TrainedModes txModes = TrainedModes.Fsk;
     private TrainedModes rxModes = TrainedModes.Fsk;
@@ -70,6 +75,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
     private byte txProfile;
     private byte rxProfile;
     private ulong callerId;
+    private ulong canceledCallerId;
     private ulong answererId;
     private byte offerFlags;
     private int round;
@@ -108,7 +114,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
 
     internal AcousticSession(IAudioDuplex audio, MessageStore store, TimeProvider? time, bool supportV34,
         bool supportFixedTone = true, SigningAccount? account = null, ConversationArchive? archive = null,
-        bool supportCancellation = true, bool supportFiles = true, bool supportBurst = true)
+        bool supportCancellation = true, bool supportFiles = true, bool supportBurst = true, bool supportRescue = true)
     {
         this.audio = audio;
         this.store = store;
@@ -118,12 +124,14 @@ public sealed partial class AcousticSession : IAsyncDisposable
         this.supportCancellation = supportCancellation;
         this.supportFiles = supportCancellation && supportFiles;
         this.supportBurst = supportBurst;
+        this.supportRescue = supportRescue;
         this.account = account;
         this.archive = archive;
+        operationStop = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+        receiver = CreateReceiver();
         started = this.time.GetTimestamp();
         audio.Input += AppendInput;
         audio.Faulted += AudioFailed;
-        receiver.Received += FrameReceived;
         worker = Task.Run(WorkAsync);
         timer = this.time.CreateTimer(_ => EnqueueTick(), null, TimeSpan.FromMilliseconds(40), TimeSpan.FromMilliseconds(40));
     }
@@ -136,19 +144,20 @@ public sealed partial class AcousticSession : IAsyncDisposable
 
     private long Now => (long)time.GetElapsedTime(started).TotalMilliseconds;
 
+    private CancellationToken OperationToken => operationStop.Token;
+
     private bool InLink => step is Step.Active or Step.Linger;
 
     private bool Enhanced => (offerFlags & V34Flag) != 0;
 
     private bool NativeTone => (offerFlags & ToneFlag) != 0;
 
-    private FrameFormat DiscoveryFormat => new(0, FixedTone: discoveryTone);
-
-    private FrameFormat StartupControl => new(0, FixedTone: NativeTone);
+    private FrameFormat StartupControl => rescueHandshake ? FrameFormat.Rescue : new(0, FixedTone: NativeTone);
 
     private bool PasswordRequired => (offerFlags & PasswordFlag) != 0;
 
-    private byte AdvertisedCeiling => Enhanced ? localCeiling : Math.Min(localCeiling, ModemProfile.LegacyCeiling);
+    private byte AdvertisedCeiling => discoveryFormat.IsRescue ? (byte)0
+        : Enhanced ? localCeiling : Math.Min(localCeiling, ModemProfile.LegacyCeiling);
 
     public Task SetListeningAsync(bool enabled, string password, byte maxProfile, bool allowFullDuplex = false) => Submit(() =>
     {
@@ -171,7 +180,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
         Reset();
         expectedPeer = expectedFingerprint is null ? null : PeerProof.NormalizeFingerprint(expectedFingerprint);
         caller = true;
-        discoveryTone = supportFixedTone;
+        discoveryFormat = new FrameFormat(0, FixedTone: supportFixedTone);
         callerId = Wire.FreshId();
         outgoingPassword = remotePassword;
         Set(Step.Discovery, Phase.Discovering, "正在广播呼叫并收集空闲应答");
@@ -198,10 +207,47 @@ public sealed partial class AcousticSession : IAsyncDisposable
             }
             finally
             {
-                Reset("已取消连接");
+                if (!OperationToken.IsCancellationRequested)
+                    Reset("已取消连接");
             }
         }
     });
+
+    public Task ForceCancelAsync()
+    {
+        lock (interruption)
+        {
+            if (Volatile.Read(ref disposed) != 0)
+                return Task.FromException(new ObjectDisposedException(nameof(AcousticSession)));
+            if (forceCancel is { IsCompleted: false })
+                return forceCancel;
+
+            var previous = operationStop;
+            Task interrupted = previous.CancelAsync();
+            forceCancel = Submit(async () =>
+            {
+                try
+                {
+                    await interrupted.ConfigureAwait(false);
+                    await FinishDuplexPlaybackAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    lock (interruption)
+                    {
+                        operationStop = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                        previous.Dispose();
+                    }
+
+                    Volatile.Write(ref receiver, CreateReceiver());
+                    if (callerId != 0)
+                        canceledCallerId = callerId;
+                    Reset("已强制取消连接");
+                }
+            }, force: true);
+            return forceCancel;
+        }
+    }
 
     public Task QueueAsync(MessageStore.TextMessage message, Guid? destination = null) =>
         QueueAsync(message, destination, CancellationToken.None);
@@ -273,21 +319,30 @@ public sealed partial class AcousticSession : IAsyncDisposable
 
         audio.Input -= AppendInput;
         audio.Faulted -= AudioFailed;
-        receiver.Received -= FrameReceived;
         await timer.DisposeAsync().ConfigureAwait(false);
         await stop.CancelAsync().ConfigureAwait(false);
         jobs.Writer.TryComplete();
         await worker.ConfigureAwait(false);
         await FinishDuplexPlaybackAsync().ConfigureAwait(false);
-        stop.Dispose();
+        lock (interruption)
+        {
+            operationStop.Dispose();
+            stop.Dispose();
+        }
     }
 
-    private void AppendInput(ReadOnlyMemory<float> data) => receiver.Push(data.Span);
+    private void AppendInput(ReadOnlyMemory<float> data) => Volatile.Read(ref receiver).Push(data.Span);
 
-    private void FrameReceived(AcousticReceiver.Frame frame)
+    private AcousticReceiver CreateReceiver()
     {
-        if (frame.Packet is not null)
-            jobs.Writer.TryWrite(() => ProcessFrameAsync(frame));
+        var next = new AcousticReceiver();
+        next.Received += frame =>
+        {
+            if (frame.Packet is not null)
+                jobs.Writer.TryWrite(() => next == receiver && !OperationToken.IsCancellationRequested
+                    ? ProcessFrameAsync(frame) : Task.CompletedTask);
+        };
+        return next;
     }
 
     private void AudioFailed(Exception exception) => jobs.Writer.TryWrite(() =>
@@ -305,7 +360,8 @@ public sealed partial class AcousticSession : IAsyncDisposable
         {
             try
             {
-                await TickAsync().ConfigureAwait(false);
+                if (!OperationToken.IsCancellationRequested)
+                    await TickAsync().ConfigureAwait(false);
             }
             finally
             {
@@ -314,7 +370,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
         });
     }
 
-    private Task Submit(Func<Task> action)
+    private Task Submit(Func<Task> action, bool force = false)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!jobs.Writer.TryWrite(async () =>
@@ -322,8 +378,14 @@ public sealed partial class AcousticSession : IAsyncDisposable
             try
             {
                 stop.Token.ThrowIfCancellationRequested();
+                if (!force)
+                    OperationToken.ThrowIfCancellationRequested();
                 await action().ConfigureAwait(false);
                 completion.TrySetResult();
+            }
+            catch (OperationCanceledException exception) when (stop.IsCancellationRequested || OperationToken.IsCancellationRequested)
+            {
+                completion.TrySetCanceled(exception.CancellationToken);
             }
             catch (Exception exception)
             {
@@ -344,7 +406,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
             {
                 await job().ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            catch (OperationCanceledException) when (stop.IsCancellationRequested || OperationToken.IsCancellationRequested)
             {
             }
             catch (Exception exception)
@@ -363,13 +425,21 @@ public sealed partial class AcousticSession : IAsyncDisposable
         switch (step)
         {
             case Step.Discovery when now >= due:
-                if (++round < DiscoveryRounds || (!discoveryTone && round == DiscoveryRounds && offers.Count == 0))
+                if (++round < DiscoveryRounds || (discoveryFormat == default && round == DiscoveryRounds && offers.Count == 0))
                     await BroadcastAsync().ConfigureAwait(false);
-                else if (discoveryTone && offers.Count == 0)
+                else if (discoveryFormat.FixedTone && offers.Count == 0)
                 {
-                    discoveryTone = false;
+                    discoveryFormat = default;
                     round = 0;
-                    Set(Step.Discovery, Phase.Discovering, "固定载波未收到应答，正在用兼容方式查找对端");
+                    Set(Step.Discovery, Phase.Discovering, "固定载波未收到应答，正在用 8-FSK 查找对端");
+                    await BroadcastAsync().ConfigureAwait(false);
+                }
+                else if (supportRescue && discoveryFormat == default && offers.Count == 0)
+                {
+                    discoveryFormat = FrameFormat.Rescue;
+                    rescueHandshake = true;
+                    round = 0;
+                    Set(Step.Discovery, Phase.Discovering, "8-FSK 未收到应答，正在用 2-FSK 兜底查找对端");
                     await BroadcastAsync().ConfigureAwait(false);
                 }
                 else
@@ -384,7 +454,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
                 await SendPlainAsync(Wire.Kind.Offer, answererId, [(byte)offeredRound, offerFlags]).ConfigureAwait(false);
                 break;
             case Step.WaitKey or Step.WaitConfirmed or Step.WaitReport or Step.WaitReady when now >= due:
-                if (attempts >= 3)
+                if (attempts >= (supportRescue && !rescueHandshake ? 4 : 3))
                 {
                     Reset(failure: "协商超时。请检查两个方向的音频路径。");
                     break;
@@ -399,7 +469,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
             case Step.FirstPoll or Step.Active when caller && now >= due:
                 await PollAsync().ConfigureAwait(false);
                 break;
-            case Step.Active when !caller && now - lastContact > PeerSilence:
+            case Step.Active when !caller && PeerTimedOut(now):
                 Reset(failure: "对端已失联，未完成协商关闭。");
                 break;
             case Step.Linger when now >= expires:
@@ -410,13 +480,13 @@ public sealed partial class AcousticSession : IAsyncDisposable
 
     private async Task ProcessFrameAsync(AcousticReceiver.Frame frame)
     {
-        if (frame.Format.FixedTone && !supportFixedTone)
+        if ((frame.Format.FixedTone && !supportFixedTone) || (frame.Format.IsRescue && !supportRescue))
             return;
         byte[] packet = frame.Packet!;
         var kind = (Wire.Kind)(packet[0] & 0x7f);
         if (kind < Wire.Kind.Confirm && (packet[0] & Wire.Direction) == 0)
         {
-            if (frame.Profile == 0 && packet.Length >= Wire.PairHeader)
+            if ((frame.Profile == 0 || frame.Format.IsRescue) && packet.Length >= Wire.PairHeader)
                 await ProcessPlainAsync(kind, packet, frame).ConfigureAwait(false);
             return;
         }
@@ -427,7 +497,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
         if (!cipher.TryOpen(packet, out byte[] body))
         {
             if (step == Step.WaitConfirm && kind == Wire.Kind.Confirm)
-                await RejectAuthenticationAsync(frame.Format.FixedTone).ConfigureAwait(false);
+                await RejectAuthenticationAsync(ControlReply(frame.Format)).ConfigureAwait(false);
             return;
         }
 
@@ -440,7 +510,8 @@ public sealed partial class AcousticSession : IAsyncDisposable
         ulong from = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(packet.AsSpan(1));
         ulong to = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(packet.AsSpan(9));
         byte[] body = packet[Wire.PairHeader..];
-        if (kind == Wire.Kind.Call && from != 0 && body.Length == 1 && body[0] <= DiscoveryRounds
+        if (kind == Wire.Kind.Call && from != 0 && from != canceledCallerId && IsDiscoveryFormat(frame.Format)
+            && body.Length == 1 && body[0] <= DiscoveryRounds
             && Now >= nextIncomingCall)
         {
             if (step is Step.Listening || (step == Step.Linger && listen)
@@ -451,30 +522,35 @@ public sealed partial class AcousticSession : IAsyncDisposable
                 expectedPeer = pin;
                 callerId = from;
                 answererId = Wire.FreshId();
-                discoveryTone = frame.Format.FixedTone;
+                discoveryFormat = frame.Format;
+                rescueHandshake = discoveryFormat.IsRescue;
                 offerFlags = incomingPassword.Length > 0 ? PasswordFlag : (byte)0;
                 if (account is not null)
                     offerFlags |= SignatureFlag;
                 Set(Step.Offered, Phase.Discovering, "收到呼叫，等待应答时隙及对端确认");
             }
 
-            if (step == Step.Offered && from == callerId && discoveryTone && !frame.Format.FixedTone)
+            if (step == Step.Offered && from == callerId && discoveryFormat != frame.Format
+                && (frame.Format.IsRescue || (discoveryFormat.FixedTone && frame.Format == default)))
             {
-                discoveryTone = false;
+                discoveryFormat = frame.Format;
+                rescueHandshake = discoveryFormat.IsRescue;
                 offeredRound = -1;
                 offerFlags &= unchecked((byte)~ToneFlag);
+                if (rescueHandshake)
+                    offerFlags &= unchecked((byte)~V34Flag);
             }
 
-            if (step == Step.Offered && from == callerId && discoveryTone == frame.Format.FixedTone && body[0] > offeredRound)
+            if (step == Step.Offered && from == callerId && discoveryFormat == frame.Format && body[0] > offeredRound)
             {
                 offeredRound = body[0];
-                if (supportV34 && to == Wire.V34Discovery)
+                if (supportV34 && !rescueHandshake && to == Wire.V34Discovery)
                     offerFlags |= V34Flag;
-                if ((offerFlags & V34Flag) != 0 && discoveryTone)
+                if ((offerFlags & V34Flag) != 0 && discoveryFormat.FixedTone)
                     offerFlags |= ToneFlag;
                 int slot = DiscoverySlot(from, answererId, offeredRound);
                 due = to == answererId ? long.MaxValue : Now + 460 + slot * OfferSlotLength();
-                expires = Now + 26_000;
+                expires = Now + (rescueHandshake ? 62_000 : 26_000);
                 Observe(frame);
             }
 
@@ -485,7 +561,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
             return;
 
         if (kind == Wire.Kind.Offer && caller && to is not (0 or Wire.V34Discovery) && body.Length == 2
-            && ValidOffer(body[1], frame.Format.FixedTone) && (step != Step.Discovery || frame.Format.FixedTone == discoveryTone)
+            && ValidOffer(body[1], frame.Format.FixedTone) && frame.Format == discoveryFormat
             && body[0] <= round && step is Step.Discovery or Step.WaitKey or Step.WaitConfirmed or Step.WaitReport or Step.WaitReady or Step.FirstPoll)
         {
             offers.TryAdd(to, body[1]);
@@ -523,7 +599,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
             return;
         }
 
-        if (body.Length != 2 + KeyAgreement.PublicSize || body[0] >= ModemProfile.All.Count || body[1] != offerFlags)
+        if (body.Length != 2 + KeyAgreement.PublicSize || body[0] > ModemProfile.Fastest || body[1] != offerFlags)
             return;
 
         if (kind == Wire.Kind.Select && !caller && step is Step.Offered or Step.WaitConfirm)
@@ -543,15 +619,17 @@ public sealed partial class AcousticSession : IAsyncDisposable
                 return;
             }
 
-            expires = Now + 32_000;
             Observe(frame);
             await PauseAsync(Guard).ConfigureAwait(false);
-            FrameFormat format = new(0, Enhanced && first ? FrameFormat.Signal.AnswerTone : FrameFormat.Signal.Legacy,
-                FixedTone: NativeTone && frame.Format.FixedTone);
+            FrameFormat format = frame.Format.IsRescue ? FrameFormat.Rescue
+                : new(0, Enhanced && first ? FrameFormat.Signal.AnswerTone : FrameFormat.Signal.Legacy,
+                    FixedTone: NativeTone && frame.Format.FixedTone);
             await SendAsync(keyPacket!, format).ConfigureAwait(false);
+            expires = Now + HandshakeWait(32_000, format);
         }
         else if (kind == Wire.Kind.Key && caller && step == Step.WaitKey)
         {
+            rescueHandshake |= frame.Format.IsRescue;
             commonCeiling = Math.Min(AdvertisedCeiling, body[0]);
             detectedAnswer = Enhanced && frame.DetectedAnswer;
             cipher = agreement!.Complete(body.AsSpan(2), selection!, packet);
@@ -573,7 +651,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
             case Wire.Kind.Confirm when !caller && step is Step.WaitConfirm or Step.WaitMeasure:
                 if (!VerifyConfirmation(body, out string? failure))
                 {
-                    await RejectAuthenticationAsync(frame.Format.FixedTone, failure).ConfigureAwait(false);
+                    await RejectAuthenticationAsync(ControlReply(frame.Format), failure).ConfigureAwait(false);
                     break;
                 }
 
@@ -582,14 +660,14 @@ public sealed partial class AcousticSession : IAsyncDisposable
                     rxLinePlan = frame.LinePlan;
                 Set(Step.WaitMeasure, Phase.Probing, lineReceived && frame.MeasuredLine
                     ? "已测量来向 L1/L2，发送反向线路探测" : "密钥已确认，等待对端训练");
-                expires = Now + 42_000;
                 await PauseAsync(Guard).ConfigureAwait(false);
                 byte[] confirmation = Confirmation();
                 if (Enhanced)
                     confirmation = [.. confirmation, rxLinePlan];
                 FrameFormat answerFormat = lineReceived ? LineFormat(true, frame.Format.Differential, frame.Format.FixedTone)
-                    : new FrameFormat(0, FixedTone: frame.Format.FixedTone);
+                    : ControlReply(frame.Format);
                 await SendSecureAsync(Wire.Kind.Confirmed, confirmation, answerFormat).ConfigureAwait(false);
+                expires = Now + HandshakeWait(42_000, answerFormat);
                 break;
             case Wire.Kind.Confirmed when caller && step == Step.WaitConfirmed:
                 var proof = body.AsMemory();
@@ -617,6 +695,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
                     break;
                 }
 
+                rescueHandshake |= frame.Format.IsRescue;
                 attempts = 0;
                 Set(Step.WaitReport, Phase.Probing, Enhanced
                     ? "正在交换 PP/TRN 训练样本并测量可用档位" : "正在双向探测载波与可用速率");
@@ -636,15 +715,16 @@ public sealed partial class AcousticSession : IAsyncDisposable
                 txLinePlan = Enhanced ? body[0] : V34Signals.DefaultPlan;
                 Set(Step.WaitConfigure, Phase.Probing, reportOnly ? "正在重发线路测量报告" : "正在发送反向探测和接收质量报告");
                 await PauseAsync(Guard).ConfigureAwait(false);
-                if (!reportOnly)
+                if (!reportOnly && !frame.Format.IsRescue)
                     await SendProbesAsync().ConfigureAwait(false);
                 await SendSecureAsync(Wire.Kind.Report, MeasuredModes().Encode(Enhanced),
-                    new FrameFormat(0, FixedTone: frame.Format.FixedTone)).ConfigureAwait(false);
-                expires = Now + 45_000;
+                    ControlReply(frame.Format)).ConfigureAwait(false);
+                expires = Now + HandshakeWait(45_000, frame.Format);
                 break;
             case Wire.Kind.Report when caller && step == Step.WaitReport:
                 if (TrainedModes.Read(body, Enhanced, commonCeiling, txLinePlan) is not { } report)
                     break;
+                rescueHandshake |= frame.Format.IsRescue;
                 SetModes(report, MeasuredModes());
                 attempts = 0;
                 Set(Step.WaitReady, Phase.Negotiating, "已选择双向调制档位，等待对端就绪");
@@ -660,16 +740,20 @@ public sealed partial class AcousticSession : IAsyncDisposable
                 {
                     SetModes(outgoing, incoming);
                     Set(Step.AwaitFirst, Phase.Negotiating, "速率协商完成，等待首个加密数据回合");
-                    expires = Now + 52_000;
                     await PauseAsync(Guard).ConfigureAwait(false);
-                    FrameFormat readyFormat = frame.Profile > 0 ? ControlFormat(txModes) : new FrameFormat(0, FixedTone: frame.Format.FixedTone);
+                    FrameFormat readyFormat = frame.Format.IsRescue || frame.Profile == 0
+                        ? ControlReply(frame.Format) : ControlFormat(txModes);
                     await SendSecureAsync(Wire.Kind.Ready, body, readyFormat).ConfigureAwait(false);
+                    expires = Now + HandshakeWait(52_000, readyFormat);
                 }
 
                 break;
             case Wire.Kind.Ready when caller && step == Step.WaitReady:
                 if (body.AsSpan().SequenceEqual(Configuration()))
                 {
+                    rescueHandshake |= frame.Format.IsRescue;
+                    if (rescueHandshake)
+                        txProfile = rxProfile = ModemProfile.Rescue;
                     BeginTransfer();
                     attempts = 0;
                     due = Now + Guard;
@@ -678,7 +762,8 @@ public sealed partial class AcousticSession : IAsyncDisposable
 
                 break;
             case Wire.Kind.Poll or Wire.Kind.PollPart when !caller && !duplexStarted && step is Step.AwaitFirst or Step.Active or Step.Linger:
-                if (ReadTurn(body, kind == Wire.Kind.PollPart, frame) is { } poll && txModes.Has(poll.ReplyProfile)
+                if (ReadTurn(body, kind == Wire.Kind.PollPart, frame) is { } poll && AcceptsDataProfile(poll.ReplyProfile, txModes)
+                    && (poll.ReplyProfile == ModemProfile.Rescue) == frame.Format.IsRescue
                     && (!fullDuplex || poll.Number == 1))
                     await AnswerPollAsync(poll, frame.Profile).ConfigureAwait(false);
                 break;
@@ -690,15 +775,22 @@ public sealed partial class AcousticSession : IAsyncDisposable
                 if (ReadTurn(body, kind == Wire.Kind.DuplexPart, frame) is { } duplexTurn)
                     ReceiveDuplex(duplexTurn, frame.Profile);
                 break;
+            case Wire.Kind.RescueNotice when frame.Format.IsRescue && body.Length == 0 && step is Step.Active or Step.Linger:
+                lastContact = Now;
+                slowTurnUntil = lastContact + MaxRescueTurnTime;
+                if (duplexStarted)
+                    txProfile = ModemProfile.Rescue;
+                break;
         }
     }
 
     private async Task BroadcastAsync()
     {
         // Once an answer is heard, it sits out the next sweep so a second answer can be heard alone.
-        ulong silent = offers.Count == 1 ? offers.Keys.Single() : supportV34 ? Wire.V34Discovery : 0;
+        ulong silent = offers.Count == 1 ? offers.Keys.Single() : supportV34 && !discoveryFormat.IsRescue ? Wire.V34Discovery : 0;
         await SendPlainAsync(Wire.Kind.Call, silent, [(byte)round]).ConfigureAwait(false);
         due = Now + 460 + DiscoverySlots * OfferSlotLength() + 550;
+        ShowResponseDeadline(due);
     }
 
     private async Task SelectAsync()
@@ -744,6 +836,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
             return false;
         if (account is null)
             return body.Length == proofSize;
+        ShowActivity("正在核验对端账号签名与指纹");
         if (PeerProof.Verify(body[proofSize..], cipher.Transcript.Span, !caller) is not { } signed
             || (peer is not null && signed != peer))
         {
@@ -761,12 +854,12 @@ public sealed partial class AcousticSession : IAsyncDisposable
         return true;
     }
 
-    private async Task RejectAuthenticationAsync(bool fixedTone, string? failure = null)
+    private async Task RejectAuthenticationAsync(FrameFormat format, string? failure = null)
     {
         nextIncomingCall = Now + 2000;
         await PauseAsync(Guard).ConfigureAwait(false);
         await SendAsync(Wire.Plain(Wire.Kind.Reject, callerId, answererId, [failure is null ? (byte)1 : (byte)2]),
-            new FrameFormat(0, FixedTone: fixedTone)).ConfigureAwait(false);
+            format).ConfigureAwait(false);
         Reset(failure: failure ?? "来电口令未通过验证。");
     }
 
@@ -778,12 +871,12 @@ public sealed partial class AcousticSession : IAsyncDisposable
             case Step.WaitKey:
                 FrameFormat keyRequest = RetryControl();
                 await SendAsync(selection!, keyRequest).ConfigureAwait(false);
-                FrameFormat keyFormat = keyRequest with { SignalKind = Enhanced && attempts == 1
-                    ? FrameFormat.Signal.AnswerTone : FrameFormat.Signal.Legacy };
+                FrameFormat keyFormat = Enhanced && attempts == 1 && !keyRequest.IsRescue
+                    ? keyRequest with { SignalKind = FrameFormat.Signal.AnswerTone } : keyRequest;
                 due = Now + AirTime(Wire.PairHeader + KeyAgreement.PublicSize + 2, keyFormat) + ResponseMargin;
                 break;
             case Step.WaitConfirmed:
-                bool withLine = Enhanced && attempts < 3;
+                bool withLine = Enhanced && !rescueHandshake && attempts < 3;
                 bool differential = detectedAnswer && commonCeiling > 0 && attempts == 1;
                 FrameFormat requestFormat = withLine ? LineFormat(false, differential, NativeTone) : RetryControl();
                 FrameFormat replyFormat = withLine ? LineFormat(true, differential, NativeTone) : requestFormat;
@@ -792,13 +885,13 @@ public sealed partial class AcousticSession : IAsyncDisposable
                     replyFormat) + ResponseMargin;
                 break;
             case Step.WaitReport:
-                bool replayReport = Enhanced && attempts == 2;
-                if (!replayReport)
-                    await SendProbesAsync().ConfigureAwait(false);
                 FrameFormat reportFormat = RetryControl();
+                bool replayReport = Enhanced && attempts == 2;
+                if (!replayReport && !reportFormat.IsRescue)
+                    await SendProbesAsync().ConfigureAwait(false);
                 await SendSecureAsync(Wire.Kind.Measure, Enhanced ? [rxLinePlan, replayReport ? (byte)1 : (byte)0] : [],
                     reportFormat).ConfigureAwait(false);
-                int probeTime = ProbeFormats(true, rxLinePlan).Sum(format =>
+                int probeTime = reportFormat.IsRescue ? 0 : ProbeFormats(true, rxLinePlan).Sum(format =>
                     AirTime(SecureOverhead + Wire.ProbeData(format.Profile).Length, format) + (Enhanced ? PlaybackAllowance : 0));
                 due = Now + probeTime + AirTime(SecureOverhead + (Enhanced ? 2 : 1), reportFormat) + ResponseMargin
                     + (Enhanced ? PlaybackAllowance : 0);
@@ -807,11 +900,14 @@ public sealed partial class AcousticSession : IAsyncDisposable
                 byte[] configured = Configuration();
                 FrameFormat configureFormat = attempts == 1 ? ControlFormat(txModes) : RetryControl();
                 await SendSecureAsync(Wire.Kind.Configure, configured, configureFormat).ConfigureAwait(false);
-                FrameFormat readyFormat = configureFormat.Profile > 0 ? ControlFormat(rxModes) : configureFormat;
+                FrameFormat readyFormat = configureFormat.IsRescue || configureFormat.Profile == 0
+                    ? configureFormat : ControlFormat(rxModes);
                 due = Now + AirTime(SecureOverhead + configured.Length, readyFormat) + ResponseMargin
                     + (Enhanced ? PlaybackAllowance : 0);
                 break;
         }
+
+        ShowResponseDeadline(due);
     }
 
     private async Task SendProbesAsync()
@@ -884,8 +980,10 @@ public sealed partial class AcousticSession : IAsyncDisposable
         rxProfile = incoming.Highest;
     }
 
-    private bool IsDataFrame(AcousticReceiver.Frame frame) => rxModes.Has(frame.Profile)
+    private bool IsDataFrame(AcousticReceiver.Frame frame) => AcceptsDataProfile(frame.Profile, rxModes)
         && frame.Format == DataFormat(frame.Profile, rxModes);
+
+    private bool AcceptsDataProfile(byte profile, TrainedModes modes) => profile == ModemProfile.Rescue ? supportRescue : modes.Has(profile);
 
     private byte[] Configuration() => [.. txModes.Encode(Enhanced), .. rxModes.Encode(Enhanced)];
 
@@ -947,8 +1045,10 @@ public sealed partial class AcousticSession : IAsyncDisposable
 
             retries++;
             stableTurns = 0;
-            txProfile = txModes.AtMost(FallBack(txProfile));
-            rxProfile = rxModes.AtMost(FallBack(rxProfile));
+            txProfile = FallBack(txProfile, txModes, attempts);
+            rxProfile = FallBack(rxProfile, rxModes, attempts);
+            if (txProfile == ModemProfile.Rescue || rxProfile == ModemProfile.Rescue)
+                txProfile = rxProfile = ModemProfile.Rescue;
             pendingTurn = pendingTurn with { ReplyProfile = rxProfile };
         }
         else
@@ -969,6 +1069,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
         await SendTurnAsync(Wire.Kind.Poll, Wire.Kind.PollPart, pendingTurn).ConfigureAwait(false);
         due = Now + TurnAirTime(ExchangeOverhead + expectedReplyCapacity, DataFormat(rxProfile, rxModes)) + ResponseMargin
             + (Enhanced ? PlaybackAllowance : 0);
+        ShowResponseDeadline(due);
     }
 
     private async Task AnswerPollAsync(Turn poll, byte profile)
@@ -989,6 +1090,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
         }
 
         lastContact = Now;
+        slowTurnUntil = 0;
         txProfile = poll.ReplyProfile;
         rxProfile = profile;
         if (poll.Number != previous)
@@ -1016,7 +1118,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
         await SendTurnAsync(Wire.Kind.Reply, Wire.Kind.ReplyPart, reply).ConfigureAwait(false);
         if (reply.State.HasFlag(Turn.Flags.Release))
         {
-            expires = Now + 32_000;
+            expires = Now + (txProfile == ModemProfile.Rescue ? RescueLinger : Linger);
             if (step != Step.Linger)
             {
                 transfer?.Dispose();
@@ -1034,10 +1136,12 @@ public sealed partial class AcousticSession : IAsyncDisposable
         Turn request = pendingTurn!;
         pendingTurn = null;
         lastContact = Now;
+        slowTurnUntil = 0;
         // A reply at the original higher rate confirms the earlier poll was received before the retry.
-        if (Enhanced && profile > request.ReplyProfile && reply.ReplyProfile > txProfile && txModes.Has(reply.ReplyProfile))
+        if (Enhanced && profile != ModemProfile.Rescue && txProfile != ModemProfile.Rescue
+            && profile > request.ReplyProfile && reply.ReplyProfile > txProfile && txModes.Has(reply.ReplyProfile))
             txProfile = reply.ReplyProfile;
-        rxProfile = profile;
+        rxProfile = txProfile == ModemProfile.Rescue ? ModemProfile.Rescue : profile;
         if (step == Step.FirstPoll)
         {
             transfer!.SupportsCancellation = supportCancellation && reply.AdvertisesCancellation;
@@ -1059,8 +1163,9 @@ public sealed partial class AcousticSession : IAsyncDisposable
 
         if (attempts == 0 && (request.Chunk.Length > 0 || reply.Chunk.Length > 0) && ++stableTurns >= 5)
         {
-            txProfile = txModes.Next(txProfile);
-            if (impairment <= ModemProfile.All[rxProfile].TrainingLimit)
+            if (txProfile != ModemProfile.Rescue)
+                txProfile = txModes.Next(txProfile);
+            if (rxProfile != ModemProfile.Rescue && impairment <= ModemProfile.All[rxProfile].TrainingLimit)
                 rxProfile = rxModes.Next(rxProfile);
             stableTurns = 0;
         }
@@ -1072,7 +1177,14 @@ public sealed partial class AcousticSession : IAsyncDisposable
 
     private void Apply(Turn turn)
     {
+        bool awaiting = transfer!.AwaitingAcknowledgment;
         int sent = turn.AdvertisesBurst ? 0 : transfer!.Confirm(turn.Acknowledgment);
+        if (awaiting && !transfer.AwaitingAcknowledgment)
+        {
+            if (transmission is { } previous && ReferenceEquals(activity?.Playback, previous.Playback))
+                activity = new LinkActivity("已收到对端确认");
+            transmission = null;
+        }
         int received = transfer!.Accept(turn.Chunk);
         if (sent != 0 || received != 0)
             throughput.Enqueue((Now, sent, received));
@@ -1108,16 +1220,24 @@ public sealed partial class AcousticSession : IAsyncDisposable
         corrections += frame.CorrectedBits;
     }
 
-    private FrameFormat DataFormat(byte profile, TrainedModes modes) => Enhanced && profile > 0
+    private FrameFormat DataFormat(byte profile, TrainedModes modes) => profile == ModemProfile.Rescue ? FrameFormat.Rescue : Enhanced && profile > 0
         ? new FrameFormat(profile, FrameFormat.Signal.Data, modes.Alternate(profile), FixedTone: NativeTone) : new FrameFormat(profile);
 
     private FrameFormat ControlFormat(TrainedModes modes)
     {
         byte robustQam = modes.Next(0);
-        return Enhanced && robustQam is 1 or 2 ? DataFormat(robustQam, modes) : StartupControl;
+        return !rescueHandshake && Enhanced && robustQam is 1 or 2 ? DataFormat(robustQam, modes) : StartupControl;
     }
 
-    private FrameFormat RetryControl() => attempts < 3 ? StartupControl : default;
+    private FrameFormat RetryControl() => rescueHandshake || attempts >= 4 ? FrameFormat.Rescue : attempts < 3 ? StartupControl : default;
+
+    // A signed 2-FSK confirmation and its reply can occupy the line for nearly a minute per attempt.
+    private int HandshakeWait(int legacyWait, FrameFormat format) => !supportRescue ? legacyWait
+        : format.IsRescue ? 170_000 : 100_000;
+
+    private static FrameFormat ControlReply(FrameFormat request) => request.IsRescue ? FrameFormat.Rescue : new(0, FixedTone: request.FixedTone);
+
+    private static bool IsDiscoveryFormat(FrameFormat format) => format.IsRescue || format == ControlReply(format);
 
     private bool ValidOffer(byte flags, bool fixedTone)
     {
@@ -1131,23 +1251,29 @@ public sealed partial class AcousticSession : IAsyncDisposable
     private static FrameFormat LineFormat(bool answerer, bool differential, bool fixedTone) => new(0,
         answerer ? FrameFormat.Signal.AnswerLine : FrameFormat.Signal.CallerLine, Differential: differential, FixedTone: fixedTone);
 
-    private Task SendPlainAsync(Wire.Kind kind, ulong target, byte[] bytes) => SendAsync(Wire.Plain(kind, callerId, target, bytes), DiscoveryFormat);
+    private Task SendPlainAsync(Wire.Kind kind, ulong target, byte[] bytes) => SendAsync(Wire.Plain(kind, callerId, target, bytes),
+        kind is Wire.Kind.Call or Wire.Kind.Offer || !rescueHandshake ? discoveryFormat : FrameFormat.Rescue);
 
     private Task SendSecureAsync(Wire.Kind kind, byte[] bytes, FrameFormat format) => SendAsync(cipher!.Seal(kind, bytes), format);
 
     private async Task SendAsync(byte[] packet, FrameFormat format)
     {
-        stop.Token.ThrowIfCancellationRequested();
+        OperationToken.ThrowIfCancellationRequested();
         await FinishDuplexPlaybackAsync().ConfigureAwait(false);
-        await audio.PlayAsync(AcousticModem.Encode(packet, format), stop.Token).ConfigureAwait(false);
+        OperationToken.ThrowIfCancellationRequested();
+        var wave = AcousticModem.Encode(packet, format);
+        var progress = new PlaybackProgress(wave.Length);
+        activity = ControlActivity((Wire.Kind)(packet[0] & 0x7f), format, progress);
+        Publish();
+        await PlayTrackedAsync(wave, progress, OperationToken).ConfigureAwait(false);
     }
 
-    private Task PauseAsync(int milliseconds) => Task.Delay(TimeSpan.FromMilliseconds(milliseconds), time, stop.Token);
+    private Task PauseAsync(int milliseconds) => Task.Delay(TimeSpan.FromMilliseconds(milliseconds), time, OperationToken);
 
     private static int AirTime(int packetBytes, FrameFormat format) => (int)Math.Ceiling(1000.0 *
         AcousticModem.WaveLength(packetBytes, format) / ModemProfile.SampleRate);
 
-    private int OfferSlotLength() => AirTime(Wire.PairHeader + 2, DiscoveryFormat) + SlotPadding;
+    private int OfferSlotLength() => AirTime(Wire.PairHeader + 2, discoveryFormat) + SlotPadding;
 
     private static int DiscoverySlot(ulong callerId, ulong answererId, int cycle)
     {
@@ -1159,18 +1285,26 @@ public sealed partial class AcousticSession : IAsyncDisposable
         return (int)((n ^ (n >> 31)) % DiscoverySlots);
     }
 
-    private static byte FallBack(byte profile) => profile switch { 6 or 5 => 4, 4 or 3 => 2, 2 => 1, _ => 0 };
+    private byte FallBack(byte profile, TrainedModes modes, int attempt) => profile switch
+    {
+        ModemProfile.Rescue => ModemProfile.Rescue,
+        0 when supportRescue && attempt >= 2 => ModemProfile.Rescue,
+        _ => modes.AtMost(profile switch { 6 or 5 => 4, 4 or 3 => 2, 2 => 1, _ => 0 }),
+    };
 
     private void SetOptions(string password, byte maxProfile)
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(maxProfile, (byte)ModemProfile.All.Count);
         incomingPassword = password;
-        localCeiling = maxProfile;
+        // The 2-FSK wire ID follows the fast modes, but it is a fallback below the whole training ladder.
+        localCeiling = Math.Min(maxProfile, ModemProfile.Fastest);
     }
 
     private void Reset(string? info = null, string? failure = null)
     {
         ResetTransport();
+        activity = null;
+        transmission = null;
         agreement?.Dispose();
         cipher?.Dispose();
         transfer?.Dispose();
@@ -1182,7 +1316,8 @@ public sealed partial class AcousticSession : IAsyncDisposable
         probeErrors.Clear();
         throughput.Clear();
         caller = false;
-        discoveryTone = false;
+        discoveryFormat = default;
+        rescueHandshake = false;
         callerId = answererId = 0;
         outgoingPassword = string.Empty;
         expectedPeer = null;
@@ -1211,6 +1346,8 @@ public sealed partial class AcousticSession : IAsyncDisposable
 
     private void Set(Step newStep, Phase newPhase, string message)
     {
+        if (step != newStep)
+            activity = null;
         step = newStep;
         phase = newPhase;
         detail = message;
@@ -1224,6 +1361,7 @@ public sealed partial class AcousticSession : IAsyncDisposable
             throughput.Dequeue();
 
         bool visibleLink = phase is Phase.Online or Phase.Closing;
+        MessageSendProgress? sendProgress = visibleLink ? transfer?.SendProgress : null;
         var next = new LinkStatus(phase, detail, txProfile, rxProfile, impairment,
             visibleLink ? throughput.Sum(entry => (double)entry.Sent * 0.8) : 0,
             visibleLink ? throughput.Sum(entry => (double)entry.Received * 0.8) : 0,
@@ -1231,12 +1369,14 @@ public sealed partial class AcousticSession : IAsyncDisposable
             visibleLink && PasswordRequired, error)
         {
             ConversationId = visibleLink ? conversationId : null,
-            SendProgress = visibleLink ? transfer?.SendProgress : null,
+            SendProgress = sendProgress,
+            SendDetails = CurrentSendDetails(sendProgress),
+            Activity = activity,
             SupportsFileTransfer = visibleLink && transfer?.SupportsFiles == true,
             BurstMode = visibleLink && useBursts,
             FullDuplex = visibleLink && fullDuplex,
-            TransmitCarrierHz = visibleLink && txProfile > 0 ? ModemProfile.All[txProfile].CarrierHz(txModes.Alternate(txProfile)) : 0,
-            ReceiveCarrierHz = visibleLink && rxProfile > 0 ? ModemProfile.All[rxProfile].CarrierHz(rxModes.Alternate(rxProfile)) : 0,
+            TransmitCarrierHz = visibleLink && txProfile is > 0 and <= ModemProfile.Fastest ? ModemProfile.All[txProfile].CarrierHz(txModes.Alternate(txProfile)) : 0,
+            ReceiveCarrierHz = visibleLink && rxProfile is > 0 and <= ModemProfile.Fastest ? ModemProfile.All[rxProfile].CarrierHz(rxModes.Alternate(rxProfile)) : 0,
         };
         if (next == status)
             return;

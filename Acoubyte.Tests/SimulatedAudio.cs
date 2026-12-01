@@ -4,7 +4,7 @@ using Acoubyte.Modem;
 
 namespace Acoubyte.Tests;
 
-internal sealed class SimulatedAudio(SimulatedAudio.Clock clock) : IAudioDuplex
+internal sealed class SimulatedAudio(SimulatedAudio.Clock clock) : IProgressAudioDuplex
 {
     private readonly List<SimulatedAudio> recipients = [];
     private readonly object capture = new();
@@ -20,6 +20,8 @@ internal sealed class SimulatedAudio(SimulatedAudio.Clock clock) : IAudioDuplex
 
     public Func<float[], Task<float[]>>? Codec { get; init; }
 
+    public Func<CancellationToken, Task>? AtMidpoint { get; set; }
+
     public long AirSamples => Interlocked.Read(ref airSamples);
 
     public int Bursts => Volatile.Read(ref bursts);
@@ -30,7 +32,9 @@ internal sealed class SimulatedAudio(SimulatedAudio.Clock clock) : IAudioDuplex
 
     public void ReportFault(Exception exception) => Faulted?.Invoke(exception);
 
-    public async Task PlayAsync(ReadOnlyMemory<float> waveform, CancellationToken cancellationToken)
+    public Task PlayAsync(ReadOnlyMemory<float> waveform, CancellationToken cancellationToken) => PlayAsync(waveform, null, cancellationToken);
+
+    public async Task PlayAsync(ReadOnlyMemory<float> waveform, Action<int>? samplesWritten, CancellationToken cancellationToken)
     {
         Interlocked.Add(ref airSamples, waveform.Length);
         Interlocked.Increment(ref bursts);
@@ -40,7 +44,15 @@ internal sealed class SimulatedAudio(SimulatedAudio.Clock clock) : IAudioDuplex
             float[]? heard = Path(waveform);
             Task<float[]>? encoded = heard is not null && Codec is { } run ? run(heard) : null;
             double seconds = (double)waveform.Length / ModemProfile.SampleRate;
+            if (AtMidpoint is { } checkpoint && samplesWritten is not null)
+            {
+                seconds /= 2;
+                await Task.Delay(TimeSpan.FromSeconds(seconds), clock, cancellationToken);
+                samplesWritten(waveform.Length / 2);
+                await checkpoint(cancellationToken);
+            }
             await Task.Delay(TimeSpan.FromSeconds(seconds), clock, cancellationToken);
+            samplesWritten?.Invoke(waveform.Length);
             if (encoded is not null)
                 heard = await encoded;
             if (heard is null)

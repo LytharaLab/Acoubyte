@@ -91,7 +91,7 @@
                     </StackPanel>
                 </Border>
                 <Border Grid.Column="3" BorderBrush="{StaticResource LineBrush}" BorderThickness="1,0,0,0" Padding="16,0,0,0"
-                        ToolTip.Tip="相对于调制信号的误差功率。重传计数单独显示于底部。">
+                        ToolTip.Tip="依据已解调信号校准的干扰读数，最高显示 100%。重传次数单独显示于底部。">
                     <StackPanel Spacing="5" VerticalAlignment="Center">
                         <TextBlock Text="信号干扰估计" Classes="quiet" />
                         <TextBlock x:Name="Interference" Text="—" Classes="mono" FontSize="21" />
@@ -108,15 +108,19 @@
                     <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
                       <StackPanel Margin="16,13,16,11" Spacing="6">
                         <Grid ColumnDefinitions="*,Auto">
-                            <TextBlock Text="音频设备" Classes="section" VerticalAlignment="Center" />
+                            <TextBlock Text="音频通道" Classes="section" VerticalAlignment="Center" />
                             <Button Grid.Column="1" x:Name="RefreshButton" Content="刷新设备" Classes="small link" Click="RefreshClicked" />
                         </Grid>
-                        <TextBlock Text="输入 · 麦克风、线路或扬声器回采" Classes="muted" FontSize="12" />
-                        <ComboBox x:Name="InputDevice" HorizontalAlignment="Stretch" SelectionChanged="DeviceChanged"
-                                  AutomationProperties.Name="输入音频设备" MaxDropDownHeight="310" />
-                        <TextBlock Text="输出 · 扬声器或虚拟音频设备" Classes="muted" FontSize="12" />
-                        <ComboBox x:Name="OutputDevice" HorizontalAlignment="Stretch" SelectionChanged="DeviceChanged"
-                                  AutomationProperties.Name="输出音频设备" MaxDropDownHeight="310" />
+                        <Button x:Name="AudioChannelButton" Content="本机音频设备 · 更改" Click="AudioChannelClicked" HorizontalAlignment="Stretch" />
+                        <TextBlock x:Name="BridgeAddress" IsVisible="False" Classes="muted" FontSize="12" TextWrapping="Wrap" />
+                        <StackPanel x:Name="PhysicalDevices" Spacing="6">
+                            <TextBlock Text="输入 · 麦克风、线路或扬声器回采" Classes="muted" FontSize="12" />
+                            <ComboBox x:Name="InputDevice" HorizontalAlignment="Stretch" SelectionChanged="DeviceChanged"
+                                      AutomationProperties.Name="输入音频设备" MaxDropDownHeight="310" />
+                            <TextBlock Text="输出 · 扬声器或虚拟音频设备" Classes="muted" FontSize="12" />
+                            <ComboBox x:Name="OutputDevice" HorizontalAlignment="Stretch" SelectionChanged="DeviceChanged"
+                                      AutomationProperties.Name="输出音频设备" MaxDropDownHeight="310" />
+                        </StackPanel>
                         <Grid ColumnDefinitions="*,*" ColumnSpacing="8" Margin="0,1,0,1">
                             <Button x:Name="PreviewButton" Content="开启监看" Click="PreviewClicked" HorizontalAlignment="Stretch" />
                             <Button Grid.Column="1" x:Name="ToneButton" Content="输出试音" Click="ToneClicked" HorizontalAlignment="Stretch" />
@@ -141,7 +145,7 @@
                                 <TextBlock Text="调制档位上限" Classes="muted" FontSize="12" />
                                 <ComboBox x:Name="ModeBox" SelectedIndex="0" HorizontalAlignment="Stretch" AutomationProperties.Name="调制档位上限">
                                     <ComboBoxItem Content="自动 · 双向探测" />
-                                    <ComboBoxItem Content="稳健 · 8-FSK 数据通道" />
+                                    <ComboBoxItem Content="稳健 · 8-FSK / 2-FSK 兜底" />
                                 </ComboBox>
                                 <CheckBox x:Name="DuplexEnabled" Content="启用全双工（独立收发线路）"
                                           ToolTip.Tip="双方均开启才会同时收发。回采本机输出设备时自动使用轮转收发。其他会混入本机输出的线路请手动关闭。" />
@@ -156,6 +160,9 @@
                                 <Button Grid.Column="1" x:Name="ConnectButton" Classes="primary" Content="建立连接" Height="37"
                                         Click="ConnectClicked" HorizontalAlignment="Stretch" />
                             </Grid>
+                            <Button x:Name="ForceCancelButton" Content="强制取消" Classes="danger" IsVisible="False"
+                                    Click="ForceCancelClicked" HorizontalAlignment="Stretch"
+                                    ToolTip.Tip="立即停止本机连接和传输，无需等待对端确认。" />
                             <TextBlock Text="一端监听，一端呼叫。两路音频需要分别接通。" Classes="quiet" TextWrapping="Wrap" />
                         </StackPanel>
                     </Border>
@@ -283,12 +290,18 @@
                         <StackPanel Spacing="7">
                             <Grid x:Name="SendProgressPanel" IsVisible="False" ColumnDefinitions="*,Auto" ColumnSpacing="8">
                                 <StackPanel Spacing="4" VerticalAlignment="Center">
-                                    <DockPanel LastChildFill="True">
-                                        <TextBlock DockPanel.Dock="Right" x:Name="QueueLabel" Classes="quiet" Margin="8,0,0,0" />
-                                        <TextBlock x:Name="SendProgressText" Classes="mono quiet" TextTrimming="CharacterEllipsis" />
-                                    </DockPanel>
-                                    <ProgressBar x:Name="SendProgressBar" Height="4" Maximum="100"
-                                                 Foreground="{StaticResource MintBrush}" AutomationProperties.Name="当前消息已确认进度" />
+                                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                        <TextBlock x:Name="SendProgressText" Classes="mono" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="1" x:Name="SendRemaining" Classes="quiet" />
+                                    </Grid>
+                                    <ProgressBar x:Name="SendProgressBar" Height="5" Maximum="100"
+                                                 Foreground="{StaticResource MintBrush}" AutomationProperties.Name="当前消息的实时发送进度"
+                                                 ToolTip.Tip="当前块按已输出的调制波形折算正文进度。已确认字节数在收到对端回执后更新。" />
+                                    <TextBlock x:Name="SendBytes" Classes="mono quiet" FontSize="11" TextWrapping="Wrap" />
+                                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                        <TextBlock x:Name="SendChunk" Classes="muted" FontSize="11" TextWrapping="Wrap" />
+                                        <TextBlock Grid.Column="1" x:Name="QueueLabel" Classes="quiet" FontSize="11" />
+                                    </Grid>
                                 </StackPanel>
                                 <Button Grid.Column="1" x:Name="CancelSendButton" Content="终止发送" Classes="small danger" Click="CancelSendClicked"
                                         ToolTip.Tip="最后一段发出后会等待对端确认。连接旧版时，可在第一段发出前终止。" />

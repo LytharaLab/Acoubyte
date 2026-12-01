@@ -17,7 +17,9 @@ public sealed class AcousticReceiver
     private int length;
     private double timing;
     private bool fixedTone;
+    private bool rescue;
     private ToneFraming.Levels levels;
+    private RescueFraming.Levels rescueLevels;
     private FrameFormat? pendingFormat;
 
     public sealed record Frame(byte[]? Packet, byte Profile, double Impairment, int CorrectedBits)
@@ -47,20 +49,21 @@ public sealed class AcousticReceiver
 
             if (pendingFormat is null)
             {
-                int header = candidate + AcousticModem.SyncLength(fixedTone);
-                int headerSamples = AcousticModem.HeaderSamples(fixedTone);
+                int header = candidate + (rescue ? RescueFraming.SyncLength : AcousticModem.SyncLength(fixedTone));
+                int headerSamples = rescue ? RescueFraming.HeaderSamples : AcousticModem.HeaderSamples(fixedTone);
                 if (available < header + headerSamples + ScanMargin)
                     break;
 
                 timing = 0;
                 var wave = buffer.AsSpan(0, available);
-                float[] soft = fixedTone
+                float[] soft = rescue ? RescueFraming.ReadBits(wave, header, headerSamples / RescueFraming.SamplesPerSymbol,
+                    rescueLevels, ref timing, out _) : fixedTone
                     ? ToneFraming.ReadBits(wave, header, headerSamples / ToneFraming.SamplesPerSymbol, levels, ref timing, out _)
                     : FrequencyShift.ReadBits(wave, header, headerSamples / Symbol, ref timing, out _);
                 byte[] data = TrellisCode.Decode(soft, AcousticModem.HeaderLength, false, out _);
                 ushort size = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(1));
                 if (BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(3)) != Checksums.Crc16(data.AsSpan(0, 3))
-                    || !FrameFormat.TryRead(data[0], size, fixedTone, out FrameFormat parsed, out length))
+                    || !FrameFormat.TryRead(data[0], size, fixedTone, rescue, out FrameFormat parsed, out length))
                 {
                     cursor = candidate + Symbol / 2;
                     candidate = -1;
@@ -72,14 +75,16 @@ public sealed class AcousticReceiver
             }
 
             FrameFormat format = pendingFormat.Value;
-            int end = start + AcousticModem.BodyLength(length, format);
-            if (available < end + TailMargin)
+            int bodySamples = AcousticModem.BodyLength(length, format);
+            int end = start + bodySamples;
+            int clockMargin = format.IsRescue ? RescueFraming.ClockMargin(bodySamples) : 0;
+            if (available < end + TailMargin + clockMargin)
                 break;
 
-            byte[]? packet = AcousticModem.Decode(buffer.AsSpan(0, available), start, length, format, levels, timing,
+            byte[]? packet = AcousticModem.Decode(buffer.AsSpan(0, available), start, length, format, levels, rescueLevels, timing,
                 out double impairment, out int corrected);
             Frame frame = ObservePrefix(new Frame(packet, format.Profile, impairment, corrected) { Format = format });
-            cursor = packet is null ? start : end - TailMargin;
+            cursor = packet is null ? start : end - TailMargin - clockMargin;
             candidate = -1;
             pendingFormat = null;
             Received?.Invoke(frame);
@@ -108,6 +113,14 @@ public sealed class AcousticReceiver
         cursor = Math.Max(cursor, ScanMargin);
         for (; cursor <= last; cursor += Stride)
         {
+            if (RescueFraming.HasLead(buffer.AsSpan(0, available), cursor))
+            {
+                if (cursor + RescueFraming.SyncLength + 3 * Stride > available)
+                    return false;
+                if (SearchRescue())
+                    return true;
+            }
+
             if (cursor <= last - 3 * Stride && SearchFixedTone())
                 return true;
 
@@ -148,6 +161,7 @@ public sealed class AcousticReceiver
 
             candidate = bestPosition;
             fixedTone = false;
+            rescue = false;
             return true;
         }
 
@@ -178,6 +192,44 @@ public sealed class AcousticReceiver
         candidate = onset;
         levels = selected;
         fixedTone = true;
+        rescue = false;
+        return true;
+    }
+
+    private bool SearchRescue()
+    {
+        var samples = buffer.AsSpan(0, available);
+        double best = RescueFraming.Score(samples, cursor, out var selected);
+        if (best < 0.32)
+            return false;
+
+        int onset = cursor;
+        for (int shift = -Stride; shift <= 3 * Stride; shift++)
+        {
+            double score = RescueFraming.Score(samples, cursor + shift, out var measured);
+            if (score <= best)
+                continue;
+            best = score;
+            onset = cursor + shift;
+            selected = measured;
+        }
+
+        // The first lead match can be early by almost half a symbol. Follow the local correlation peak.
+        while (onset < cursor + RescueFraming.SamplesPerSymbol / 2
+            && onset + RescueFraming.SyncLength < available)
+        {
+            double score = RescueFraming.Score(samples, onset + 1, out var measured);
+            if (score <= best)
+                break;
+            best = score;
+            onset++;
+            selected = measured;
+        }
+
+        candidate = onset;
+        rescueLevels = selected;
+        fixedTone = false;
+        rescue = true;
         return true;
     }
 

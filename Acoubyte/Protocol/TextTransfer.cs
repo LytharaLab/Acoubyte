@@ -22,8 +22,10 @@ internal sealed class TextTransfer(MessageStore store) : IDisposable
     private ulong received;
     private byte[]? unconfirmed;
     private int unconfirmedBodyBytes;
+    private int confirmedChunks;
     private long confirmedBytes;
     private MessageSendProgress? lastCompleted;
+    private SendDetails lastCompletedDetails;
     private bool cancelRequested;
 
     public event Action<MessageStore.TextMessage>? Delivered;
@@ -40,6 +42,10 @@ internal sealed class TextTransfer(MessageStore store) : IDisposable
 
     public bool AwaitingAcknowledgment => unconfirmed is not null;
 
+    public byte[]? PendingChunk => unconfirmed;
+
+    public int RemainingFileHeaderBytes => outgoingHeader.Length;
+
     public bool SupportsCancellation { get; set; }
 
     public bool SupportsFiles { get; set; }
@@ -48,6 +54,11 @@ internal sealed class TextTransfer(MessageStore store) : IDisposable
         ? new MessageSendProgress(message.Id, confirmedBytes, message.ByteCount,
             cancelRequested ? MessageSendState.Cancelling : MessageSendState.Sending, CanCancel)
         : lastCompleted;
+
+    public SendDetails Details => pending.TryPeek(out var message)
+        ? new SendDetails(confirmedChunks, message.FileName,
+            unconfirmed is null ? null : new OutgoingChunk(confirmedChunks + 1, unconfirmedBodyBytes, unconfirmed[8] == Abort))
+        : lastCompletedDetails;
 
     public bool IncomingIncomplete => incoming is not null;
 
@@ -116,8 +127,12 @@ internal sealed class TextTransfer(MessageStore store) : IDisposable
         confirmedBytes += payload;
         if (chunk[8] == Abort)
             Complete(MessageSendState.Cancelled);
-        else if ((chunk[8] & End) != 0)
-            Complete(MessageSendState.Delivered);
+        else
+        {
+            confirmedChunks++;
+            if ((chunk[8] & End) != 0)
+                Complete(MessageSendState.Delivered);
+        }
 
         return payload;
     }
@@ -205,7 +220,9 @@ internal sealed class TextTransfer(MessageStore store) : IDisposable
         outgoingHeader = default;
         var message = pending.Dequeue();
         lastCompleted = new MessageSendProgress(message.Id, confirmedBytes, message.ByteCount, state, false);
+        lastCompletedDetails = new SendDetails(confirmedChunks, message.FileName, null);
         confirmedBytes = 0;
+        confirmedChunks = 0;
         cancelRequested = false;
         if (state == MessageSendState.Cancelled)
             Cancelled?.Invoke(message);

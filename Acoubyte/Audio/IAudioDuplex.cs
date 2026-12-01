@@ -8,3 +8,8 @@ public interface IAudioDuplex : IAsyncDisposable
 
     Task PlayAsync(ReadOnlyMemory<float> waveform, CancellationToken cancellationToken);
 }
+
+internal interface IProgressAudioDuplex : IAudioDuplex
+{
+    Task PlayAsync(ReadOnlyMemory<float> waveform, Action<int> samplesWritten, CancellationToken cancellationToken);
+}

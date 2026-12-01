@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Acoubyte 音线桥</title>
+    <link rel="stylesheet" href="/bridge.css">
+    <script defer src="/bridge.js"></script>
+</head>
+<body>
+    <main>
+        <header class="masthead">
+            <div>
+                <h1>Acoubyte 音线桥</h1>
+                <p id="format">正在读取 PCM 配置…</p>
+            </div>
+            <span id="status" class="status" role="status">正在连接</span>
+        </header>
+        <nav class="lines" id="lines" aria-label="测试线路"></nav>
+        <section id="selected" aria-labelledby="line-title" hidden>
+            <div class="line-heading">
+                <h2 id="line-title"></h2>
+                <p>将 A、B 地址分别填入两个终端的 WebSocket 音线桥设置。</p>
+            </div>
+            <div id="endpoints" class="endpoints"></div>
+            <div id="directions" class="directions"></div>
+        </section>
+        <p id="problem" class="problem" role="alert" hidden></p>
+    </main>
+</body>
+</html>

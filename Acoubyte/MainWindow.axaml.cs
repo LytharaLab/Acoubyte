@@ -28,14 +28,16 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherTimer spectrumTimer = new() { Interval = TimeSpan.FromMilliseconds(60) };
     private readonly CancellationTokenSource lifetime = new();
 
-    private WasapiDuplex? audio;
+    private IMeteredAudioDuplex? audio;
     private AcousticSession? link;
+    private CancellationTokenSource? dialing;
+    private bool forceCanceling;
     private LinkStatus state = new(Phase.Idle, "监听来电，或建立新连接", 0, 0, null, 0, 0, 0, 0, 0, null, false, null);
     private string? lastLinkError;
     private bool listening;
     private bool changingDevices;
     private bool operating;
-    private bool importing;
+    private CancellationTokenSource? importStop;
     private bool initialized;
     private bool closing;
     private bool closeComplete;
@@ -51,15 +53,16 @@ public sealed partial class MainWindow : Window
         UpdateUi();
     }
 
-    private bool HaveDevices => InputDevice.SelectedItem is WasapiDuplex.Endpoint && OutputDevice.SelectedItem is WasapiDuplex.Endpoint;
+    private bool HaveDevices => settings.UseAudioBridge
+        || (InputDevice.SelectedItem is WasapiDuplex.Endpoint && OutputDevice.SelectedItem is WasapiDuplex.Endpoint);
 
-    private byte ModeCeiling => ModeBox.SelectedIndex == 1 ? (byte)0 : (byte)(ModemProfile.All.Count - 1);
+    private byte ModeCeiling => ModeBox.SelectedIndex == 1 ? (byte)0 : ModemProfile.Fastest;
 
     private bool FullDuplexRequested()
     {
         if (DuplexEnabled.IsChecked != true)
             return false;
-        return !(InputDevice.SelectedItem is WasapiDuplex.Endpoint { Loopback: true } input
+        return settings.UseAudioBridge || !(InputDevice.SelectedItem is WasapiDuplex.Endpoint { Loopback: true } input
             && OutputDevice.SelectedItem is WasapiDuplex.Endpoint output && input.Id == output.Id);
     }
 
@@ -95,7 +98,7 @@ public sealed partial class MainWindow : Window
         OutputDevice.ItemsSource = outputs;
         MonitorDevice.ItemsSource = outputs;
         SelectConfiguredDevices();
-        if (inputs.Count == 0 || outputs.Count == 0)
+        if (!settings.UseAudioBridge && (inputs.Count == 0 || outputs.Count == 0))
             ShowError("没有找到可用的输入和输出组合。接入音频设备后点击刷新。");
     }
 
@@ -151,29 +154,104 @@ public sealed partial class MainWindow : Window
         if (state.Busy)
         {
             if (link is not null)
-                await link.CloseAsync();
+            {
+                try
+                {
+                    await link.CloseAsync();
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
             return;
         }
 
         string? expected = ExpectedFingerprint();
         bool fullDuplex = FullDuplexRequested();
-        await OpenAudioAsync();
-        await link!.DialAsync(InboundPassword.Text ?? string.Empty, OutboundPassword.Text ?? string.Empty, ModeCeiling,
-            expected, fullDuplex);
-        ApplyState(link.Status);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        dialing = cancellation;
+        UpdateUi();
+        try
+        {
+            await OpenAudioAsync(cancellationToken: cancellation.Token);
+            cancellation.Token.ThrowIfCancellationRequested();
+            var current = link!;
+            await current.DialAsync(InboundPassword.Text ?? string.Empty, OutboundPassword.Text ?? string.Empty, ModeCeiling,
+                expected, fullDuplex);
+            if (link == current && !cancellation.IsCancellationRequested)
+                ApplyState(current.Status);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            dialing = null;
+        }
     });
 
-    private async Task OpenAudioAsync()
+    private async void ForceCancelClicked(object? sender, RoutedEventArgs args)
+    {
+        if (forceCanceling || (!state.Busy && dialing is null))
+            return;
+
+        forceCanceling = true;
+        ErrorBanner.IsVisible = false;
+        UpdateUi();
+        try
+        {
+            dialing?.Cancel();
+            importStop?.Cancel();
+            if (link is { } current)
+            {
+                await current.ForceCancelAsync();
+                if (link == current)
+                    ApplyState(current.Status);
+            }
+            else
+            {
+                ApplyState(state with { Detail = "已强制取消连接", Error = null });
+            }
+        }
+        catch (Exception exception)
+        {
+            if (!closing)
+                ShowError(exception.Message);
+        }
+        finally
+        {
+            forceCanceling = false;
+            UpdateUi();
+        }
+    }
+
+    private async Task OpenAudioAsync(WebSocketDuplex? ready = null, CancellationToken cancellationToken = default)
     {
         if (audio is not null)
             return;
-        if (!OperatingSystem.IsWindows())
-            throw new PlatformNotSupportedException("需要 Windows WASAPI 音频设备。");
-        if (InputDevice.SelectedItem is not WasapiDuplex.Endpoint input || OutputDevice.SelectedItem is not WasapiDuplex.Endpoint output)
-            throw new InvalidOperationException("请分别选择输入和输出设备。");
-
+        CancellationToken token = cancellationToken.CanBeCanceled ? cancellationToken : lifetime.Token;
         account ??= accountStore.Open();
-        WasapiDuplex device = await Task.Run(() => new WasapiDuplex(input, output));
+        IMeteredAudioDuplex device;
+        if (settings.UseAudioBridge)
+        {
+            Uri endpoint = WebSocketDuplex.ParseEndpoint(settings.AudioBridgeEndpoint ?? PcmWebSocket.DefaultEndpoint);
+            device = ready ?? await WebSocketDuplex.ConnectAsync(endpoint, token);
+        }
+        else
+        {
+            if (!OperatingSystem.IsWindows())
+                throw new PlatformNotSupportedException("需要 Windows WASAPI 音频设备。");
+            if (InputDevice.SelectedItem is not WasapiDuplex.Endpoint input || OutputDevice.SelectedItem is not WasapiDuplex.Endpoint output)
+                throw new InvalidOperationException("请分别选择输入和输出设备。");
+            device = await Task.Run(() => new WasapiDuplex(input, output), token);
+        }
+
+        if (token.IsCancellationRequested)
+        {
+            await device.DisposeAsync();
+            token.ThrowIfCancellationRequested();
+        }
+
         audio = device;
         var current = new AcousticSession(device, store, null, supportV34: true, account: account.Signing, archive: archive);
         link = current;
@@ -188,13 +266,15 @@ public sealed partial class MainWindow : Window
             if (current.Status.ConversationId is { } id)
                 Dispatcher.UIThread.Post(() => ShowMessage(id, message.Id));
         };
+        if (device is WebSocketDuplex bridge)
+            bridge.Start();
         await ApplyMonitorAsync();
         if (audio != device)
-            throw new IOException("音频设备已不可用。");
+            throw new IOException("音频通道已不可用。");
         UpdateUi();
     }
 
-    private async void AudioFault(WasapiDuplex device, Exception exception)
+    private async void AudioFault(IMeteredAudioDuplex device, Exception exception)
     {
         if (audio != device)
             return;
@@ -204,11 +284,11 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception cleanup)
         {
-            ShowError($"音频设备故障。{exception.Message} {cleanup.Message}");
+            ShowError($"音频通道故障。{exception.Message} {cleanup.Message}");
             return;
         }
 
-        ShowError($"音频设备故障。{exception.Message}");
+        ShowError($"音频通道故障。{exception.Message}");
     }
 
     private async Task CloseAudioAsync()
@@ -310,21 +390,24 @@ public sealed partial class MainWindow : Window
 
     private async Task ImportAsync(Func<CancellationToken, Task<(MessageStore.TextMessage? Message, string? Draft)>> import)
     {
-        if (importing || closing || !ViewingLiveConversation || state.State != Phase.Online
+        if (importStop is not null || closing || forceCanceling || !ViewingLiveConversation || state.State != Phase.Online
             || selectedConversation is not { } destination || link is not { } current)
             return;
-        importing = true;
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        importStop = cancellation;
+        CancellationToken token = cancellation.Token;
         UpdateComposer();
         MessageStore.TextMessage? prepared = null;
         try
         {
-            var (message, draft) = await import(lifetime.Token);
+            var (message, draft) = await import(token);
             prepared = message;
+            token.ThrowIfCancellationRequested();
             if (prepared is null)
                 return;
             if (link != current || current.Status.ConversationId != destination.Id)
                 throw new IOException("音频连接已经结束，消息未发送。");
-            await current.QueueAsync(prepared, destination.Id, lifetime.Token);
+            await current.QueueAsync(prepared, destination.Id, token);
             prepared = null;
             if (draft is not null)
             {
@@ -334,6 +417,9 @@ public sealed partial class MainWindow : Window
                     liveDraft = null;
             }
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
         catch (Exception exception)
         {
             if (!closing)
@@ -341,9 +427,9 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
+            importStop = null;
             if (prepared is not null)
                 File.Delete(prepared.Path);
-            importing = false;
             UpdateComposer();
         }
     }
@@ -436,25 +522,25 @@ public sealed partial class MainWindow : Window
         StateBadge.Text = label;
         StateLight.Fill = state.Error is not null ? Danger : state.State is Phase.Listening or Phase.Online ? Mint : state.Busy ? Caution : Quiet;
         LinkTitle.Text = state.State == Phase.Idle ? "音频通道待命" : label;
-        LinkDescription.Text = state.State != Phase.Online ? state.Detail : state.FullDuplex
-            ? "全双工 · 可同时收发"
-            : state.BurstMode ? "轮转收发 · 高档位合并确认" : "轮转收发 · 兼容模式";
+        UpdateLinkActivity(state);
         TxRate.Text = Rate(state.TransmitBitsPerSecond);
         RxRate.Text = Rate(state.ReceiveBitsPerSecond);
         TxProfile.Text = state.Connected ? Profile(state.TransmitProfile) : "—";
         RxProfile.Text = state.Connected ? Profile(state.ReceiveProfile) : "—";
         ToolTip.SetTip(TxProfile, state.Connected ? ProfileTip(state.TransmitCarrierHz) : null);
         ToolTip.SetTip(RxProfile, state.Connected ? ProfileTip(state.ReceiveCarrierHz) : null);
-        Interference.Text = state.Impairment is { } noise ? $"{100 * noise:0.0}%" : "—";
-        InterferenceBar.Value = 100 * (state.Impairment ?? 0);
-        InterferenceBar.Foreground = state.Impairment > 0.25 ? Caution : Mint;
-        Interference.Foreground = state.Impairment > 0.25 ? Caution : state.Impairment is not null ? Mint : Quiet;
+        double? interference = state.InterferencePercent;
+        var interferenceBrush = interference > 50 ? Caution : Mint;
+        Interference.Text = interference is { } percent ? $"{percent:0.0}%" : "—";
+        InterferenceBar.Value = interference ?? 0;
+        InterferenceBar.Foreground = interferenceBrush;
+        Interference.Foreground = interference is null ? Quiet : interferenceBrush;
         CorrectionCount.Text = $"纠错 {state.Corrections:N0} bit   ·   重传 {state.Retries:N0}";
         Fingerprint.Text = state.Fingerprint is null ? "会话指纹  —" :
             $"会话指纹  {state.Fingerprint}{(state.PasswordAuthenticated ? "   ·   口令已验证" : "")}";
         InputCapture.Text = audio is null ? "监看未开启" : "正在采样";
 
-        bool available = !operating && !closing;
+        bool available = !operating && !closing && !forceCanceling;
         bool canChange = available && !listening && !state.Busy;
         InputDevice.IsEnabled = canChange;
         OutputDevice.IsEnabled = canChange;
@@ -480,26 +566,58 @@ public sealed partial class MainWindow : Window
         };
         ConnectButton.Classes.Set("primary", !state.Busy);
         ConnectButton.Classes.Set("danger", state.Busy);
+        ForceCancelButton.IsVisible = state.Busy || dialing is not null || forceCanceling;
+        ForceCancelButton.IsEnabled = !forceCanceling && (state.Busy || dialing is not null);
         UpdateHistoryUi(available);
         UpdateComposer();
     }
 
     private void UpdateComposer()
     {
-        bool online = state.State == Phase.Online && ViewingLiveConversation && !closing;
+        bool online = state.State == Phase.Online && ViewingLiveConversation && !closing && !forceCanceling;
         Composer.IsEnabled = online;
-        SendButton.IsEnabled = online && !importing && !string.IsNullOrEmpty(Composer.Text);
-        FileButton.IsEnabled = online && !importing;
-        FileButton.Content = importing ? "正在处理…" : online && !state.SupportsFileTransfer ? "发送文本文件" : "发送文件";
+        SendButton.IsEnabled = online && importStop is null && !string.IsNullOrEmpty(Composer.Text);
+        FileButton.IsEnabled = online && importStop is null;
+        FileButton.Content = importStop is not null ? "正在处理…" : online && !state.SupportsFileTransfer ? "发送文本文件" : "发送文件";
         ToolTip.SetTip(FileButton, online && !state.SupportsFileTransfer ? "对端版本仅支持文本消息" : null);
     }
 
     private void UpdateSpectra(object? sender, EventArgs args)
     {
-        double input = InputPlot.Update(OperatingSystem.IsWindows() ? audio?.InputMeter : null);
-        double output = OutputPlot.Update(OperatingSystem.IsWindows() ? audio?.OutputMeter : null);
+        double input = InputPlot.Update(audio?.InputMeter);
+        double output = OutputPlot.Update(audio?.OutputMeter);
         InputLevel.Text = audio is null ? "— dBFS" : $"{input:0.0} dBFS";
         OutputLevel.Text = audio is null ? "— dBFS" : $"{output:0.0} dBFS";
+        if (link?.Status is { } snapshot)
+        {
+            UpdateLinkActivity(snapshot);
+            UpdateSendProgress(snapshot, ViewingLiveConversation && snapshot.ConversationId == state.ConversationId,
+                !operating && !closing && !forceCanceling);
+        }
+    }
+
+    private void UpdateLinkActivity(LinkStatus snapshot)
+    {
+        string summary = snapshot.State != Phase.Online ? snapshot.Detail : snapshot.FullDuplex
+            ? "全双工 · 可同时收发"
+            : snapshot.BurstMode ? "轮转收发 · 高档位合并确认" : "轮转收发 · 兼容模式";
+        if (snapshot.Activity is { } current && (snapshot.State != Phase.Online
+            || snapshot.SendProgress?.State is MessageSendState.Sending or MessageSendState.Cancelling))
+        {
+            if (current.Playback is null)
+                summary = current.Sending;
+            else if (current.Playback.FinishedAt < 0)
+                summary = $"{current.Sending} · {100d * current.Playback.Samples / current.Playback.TotalSamples:0}%"
+                    + (current.Playback.RemainingMilliseconds > 0 ? $" · 约 {FormatDuration(current.Playback.RemainingMilliseconds)}" : "");
+            else if (current.Waiting.Length > 0)
+            {
+                summary = current.Waiting;
+                if (current.WaitUntil is { } deadline && deadline - (link?.ElapsedMilliseconds ?? 0) is > 0 and var remaining)
+                    summary += $" · 本轮剩余 {FormatDuration(remaining)}";
+            }
+        }
+
+        LinkDescription.Text = summary;
     }
 
     private async void WindowClosing(object? sender, WindowClosingEventArgs args)
@@ -514,11 +632,17 @@ public sealed partial class MainWindow : Window
         try
         {
             await lifetime.CancelAsync();
-            while (operating || importing)
+            while (operating || importStop is not null || forceCanceling)
                 await Task.Delay(80);
             if (link is { } current && current.Status.Busy)
             {
-                await current.CloseAsync();
+                try
+                {
+                    await current.CloseAsync();
+                }
+                catch (OperationCanceledException)
+                {
+                }
                 while (link == current && current.Status.Busy)
                     await Task.Delay(150);
             }

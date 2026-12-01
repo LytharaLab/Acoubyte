@@ -9,7 +9,7 @@ internal readonly record struct TrainedModes(byte Mask, byte AlternateCarriers)
 
     public byte Highest => (byte)BitOperations.Log2(Mask);
 
-    public bool Has(byte profile) => profile < ModemProfile.All.Count && (Mask & (1 << profile)) != 0;
+    public bool Has(byte profile) => profile <= ModemProfile.Fastest && (Mask & (1 << profile)) != 0;
 
     public bool Alternate(byte profile) => (AlternateCarriers & (1 << profile)) != 0;
 

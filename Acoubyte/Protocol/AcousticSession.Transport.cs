@@ -5,6 +5,12 @@ namespace Acoubyte.Protocol;
 
 public sealed partial class AcousticSession
 {
+    private const int RescueSilence = 30_000;
+    private const int SlowPacketBytes = 160;
+    private const int Linger = 32_000;
+    private const int RescueLinger = 75_000;
+    private static readonly int MaxRescueTurnTime = TurnAirTime(SecureOverhead + TurnFragments.Frames * TurnFragments.PartBody,
+        FrameFormat.Rescue) + ResponseMargin;
     private readonly TurnFragments fragments = new();
     private bool preferDuplex;
     private bool useBursts;
@@ -19,6 +25,7 @@ public sealed partial class AcousticSession
     private bool duplexRespond;
     private bool duplexRelease;
     private bool duplexReleaseSent;
+    private long slowTurnUntil;
 
     private void ConfigureTransport(Turn peerTurn)
     {
@@ -30,7 +37,7 @@ public sealed partial class AcousticSession
     private int PayloadCapacity(byte profile)
     {
         int payload = ModemProfile.All[profile].PayloadBytes;
-        return useBursts && profile >= 3 ? payload * TurnFragments.Frames : payload;
+        return useBursts && profile is >= 3 and <= ModemProfile.Fastest ? payload * TurnFragments.Frames : payload;
     }
 
     private Turn? ReadTurn(byte[] body, bool fragmented, AcousticReceiver.Frame frame)
@@ -49,22 +56,73 @@ public sealed partial class AcousticSession
 
     private async Task SendTurnAsync(Wire.Kind kind, Wire.Kind part, Turn turn)
     {
-        stop.Token.ThrowIfCancellationRequested();
+        OperationToken.ThrowIfCancellationRequested();
         await FinishDuplexPlaybackAsync().ConfigureAwait(false);
-        await audio.PlayAsync(TurnWave(kind, part, turn, DataFormat(txProfile, txModes)), stop.Token).ConfigureAwait(false);
+        await PlayTurnAsync(kind, part, turn, DataFormat(txProfile, txModes)).ConfigureAwait(false);
     }
 
-    private float[] TurnWave(Wire.Kind kind, Wire.Kind part, Turn turn, FrameFormat format)
+    private Task PlayTurnAsync(Wire.Kind kind, Wire.Kind part, Turn turn, FrameFormat format)
+    {
+        CancellationToken token = OperationToken;
+        token.ThrowIfCancellationRequested();
+        MessageSendProgress? message = ReferenceEquals(transfer?.PendingChunk, turn.Chunk) ? transfer?.SendProgress : null;
+        OutgoingChunk? chunkDetails = message is null ? null : transfer!.Details.Chunk;
+        if (chunkDetails is { } preparing)
+            ShowActivity(preparing.Termination ? "正在组装终止帧" : $"正在为第 {preparing.Number} 块组帧与调制");
+        float[]? notice = format.IsRescue && SecureOverhead + Turn.Header + turn.Chunk.Length > SlowPacketBytes
+            ? AcousticModem.Encode(cipher!.Seal(Wire.Kind.RescueNotice, []), format) : null;
+        List<PayloadWaveRange>? ranges = chunkDetails is not null ? [] : null;
+        int lead = notice?.Length ?? 0;
+        float[] wave = TurnWave(kind, part, turn, format, ranges, chunkDetails?.DataBytes ?? 0, lead);
+        var progress = new PlaybackProgress(lead + wave.Length);
+        if (message is { } sending && chunkDetails is { } chunk)
+        {
+            bool retrying = transmission is { } previous && previous.MessageId == sending.MessageId && previous.ChunkNumber == chunk.Number;
+            transmission = new SendTransmission(sending.MessageId, chunk.Number, retrying, progress, ranges!);
+            string action = chunk.Termination ? "正在发送终止指令" : retrying ? $"正在重传第 {chunk.Number} 块" : $"正在发送第 {chunk.Number} 块";
+            activity = new LinkActivity(action, chunk.Termination ? "等待对端确认终止" : "等待对端确认数据块", progress);
+        }
+        else
+        {
+            (string sendingControl, string waiting) = kind switch
+            {
+                Wire.Kind.Poll => ("正在发送轮转请求", "等待对端响应"),
+                Wire.Kind.Reply => ("正在发送轮转回执", "等待下一轮请求"),
+                _ => ("正在发送确认或保活帧", ""),
+            };
+            activity = new LinkActivity(sendingControl, waiting, progress);
+        }
+
+        Publish();
+        return PlayTrackedAsync(wave, progress, token, notice);
+    }
+
+    private float[] TurnWave(Wire.Kind kind, Wire.Kind part, Turn turn, FrameFormat format, List<PayloadWaveRange>? ranges,
+        int payloadBytes, int lead)
     {
         byte[] body = turn.Encode();
         if (body.Length <= TurnFragments.SingleBody)
-            return AcousticModem.Encode(cipher!.Seal(kind, body), format);
+        {
+            var packet = cipher!.Seal(kind, body);
+            AddRange(packet.Length, lead, payloadBytes);
+            return AcousticModem.Encode(packet, format);
+        }
 
         var waves = new List<float[]>(TurnFragments.Frames);
+        int position = lead;
+        int payloadStart = body.Length - payloadBytes;
         for (int offset = 0; offset < body.Length; offset += TurnFragments.PartBody)
-            waves.Add(AcousticModem.Encode(cipher!.Seal(part, TurnFragments.Pack(body, offset)), format));
-        var result = new float[waves.Sum(wave => wave.Length)];
-        int position = 0;
+        {
+            var packet = cipher!.Seal(part, TurnFragments.Pack(body, offset));
+            int end = Math.Min(body.Length, offset + TurnFragments.PartBody);
+            AddRange(packet.Length, position, end - Math.Max(offset, payloadStart));
+            var wave = AcousticModem.Encode(packet, format);
+            waves.Add(wave);
+            position += wave.Length;
+        }
+
+        var result = new float[position - lead];
+        position = 0;
         foreach (float[] wave in waves)
         {
             wave.CopyTo(result, position);
@@ -72,14 +130,23 @@ public sealed partial class AcousticSession
         }
 
         return result;
+
+        void AddRange(int packetSize, int start, int bytes)
+        {
+            if (ranges is null || bytes <= 0)
+                return;
+            int gap = format.Profile is > 0 and <= ModemProfile.Fastest ? AcousticModem.QamGap : 0;
+            ranges.Add(new PayloadWaveRange(start + AcousticModem.BodyStart(format) + gap,
+                AcousticModem.BodyLength(packetSize, format) - gap, bytes));
+        }
     }
 
     private static int TurnAirTime(int packetSize, FrameFormat format)
     {
         int remaining = packetSize - SecureOverhead;
+        int duration = format.IsRescue && packetSize > SlowPacketBytes ? AirTime(SecureOverhead, format) : 0;
         if (remaining <= TurnFragments.SingleBody)
-            return AirTime(packetSize, format);
-        int duration = 0;
+            return duration + AirTime(packetSize, format);
         while (remaining > 0)
         {
             int length = Math.Min(remaining, TurnFragments.PartBody);
@@ -105,7 +172,7 @@ public sealed partial class AcousticSession
             return;
         }
 
-        if (now - lastContact > PeerSilence)
+        if (PeerTimedOut(now))
         {
             Reset(failure: "全双工线路已失联。请检查输入与输出是否串音。");
             return;
@@ -114,12 +181,15 @@ public sealed partial class AcousticSession
         if (duplexReleaseSent && !caller)
         {
             ReleaseConversation();
-            expires = now + 32_000;
+            expires = now + (txProfile == ModemProfile.Rescue ? RescueLinger : Linger);
             Set(Step.Linger, listen ? Phase.Listening : Phase.Idle, "双方已确认关闭");
             return;
         }
 
         bool waiting = transfer!.AwaitingAcknowledgment;
+        if (supportRescue && now >= slowTurnUntil && now - lastContact > RescueSilence && rxProfile != ModemProfile.Rescue)
+            txProfile = ModemProfile.Rescue;
+
         bool retry = waiting && now >= duplexRetryAt;
         if (retry)
         {
@@ -131,7 +201,7 @@ public sealed partial class AcousticSession
 
             retries++;
             stableTurns = 0;
-            txProfile = txModes.AtMost(FallBack(txProfile));
+            txProfile = FallBack(txProfile, txModes, duplexRetries);
         }
 
         byte[] chunk = retry || (!waiting && transfer.Queued > 0) ? transfer.Next(PayloadCapacity(txProfile)) : [];
@@ -148,7 +218,8 @@ public sealed partial class AcousticSession
             return;
         if (chunk.Length > 0)
         {
-            int reverseTime = TurnAirTime(ExchangeOverhead + PayloadCapacity(rxProfile), DataFormat(rxProfile, rxModes));
+            byte replyProfile = txProfile == ModemProfile.Rescue ? ModemProfile.Rescue : rxProfile;
+            int reverseTime = TurnAirTime(ExchangeOverhead + PayloadCapacity(replyProfile), DataFormat(replyProfile, rxModes));
             duplexRetryAt = now + TurnAirTime(SecureOverhead + Turn.Header + chunk.Length, DataFormat(txProfile, txModes))
                 + reverseTime + ResponseMargin + PlaybackAllowance;
         }
@@ -159,11 +230,10 @@ public sealed partial class AcousticSession
     private void PlayDuplex(byte[] chunk, Turn.Flags flags)
     {
         var turn = new Turn(checked(++duplexTurn), transfer!.Acknowledgment, flags, rxProfile, chunk);
-        var waveform = TurnWave(Wire.Kind.Duplex, Wire.Kind.DuplexPart, turn, DataFormat(txProfile, txModes));
         duplexRespond = false;
         duplexLastSent = Now;
         duplexReleaseSent |= flags.HasFlag(Turn.Flags.Release);
-        duplexPlayback = audio.PlayAsync(waveform, stop.Token);
+        duplexPlayback = PlayTurnAsync(Wire.Kind.Duplex, Wire.Kind.DuplexPart, turn, DataFormat(txProfile, txModes));
         Publish();
     }
 
@@ -173,7 +243,13 @@ public sealed partial class AcousticSession
             return;
         lastDuplexTurn = turn.Number;
         lastContact = Now;
+        slowTurnUntil = 0;
         rxProfile = profile;
+        if (profile == ModemProfile.Rescue && txProfile != ModemProfile.Rescue)
+        {
+            txProfile = ModemProfile.Rescue;
+            duplexRespond = true;
+        }
         if (step == Step.Linger)
         {
             duplexRespond |= turn.State.HasFlag(Turn.Flags.Release);
@@ -189,7 +265,8 @@ public sealed partial class AcousticSession
             duplexRetries = 0;
             if (++stableTurns >= 5)
             {
-                txProfile = txModes.Next(txProfile);
+                if (txProfile != ModemProfile.Rescue)
+                    txProfile = txModes.Next(txProfile);
                 stableTurns = 0;
             }
         }
@@ -227,9 +304,19 @@ public sealed partial class AcousticSession
         {
             await playing.ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        catch (OperationCanceledException) when (OperationToken.IsCancellationRequested)
         {
         }
+    }
+
+    private bool PeerTimedOut(long now)
+    {
+        long silence = now - lastContact;
+        if (now < slowTurnUntil || silence <= PeerSilence)
+            return false;
+
+        // A peer can be retrying a burst composed before it fell back to 8-FSK.
+        return !supportRescue || silence > PeerSilence + 2 * TurnAirTime(ExchangeOverhead + PayloadCapacity(rxModes.Highest), default);
     }
 
     private void ResetTransport()
@@ -239,6 +326,7 @@ public sealed partial class AcousticSession
         duplexTurn = 1;
         lastDuplexTurn = 0;
         duplexLastSent = duplexRetryAt = 0;
+        slowTurnUntil = 0;
         duplexRetries = 0;
     }
 }

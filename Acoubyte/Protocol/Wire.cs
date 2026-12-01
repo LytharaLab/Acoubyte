@@ -30,6 +30,7 @@ internal static class Wire
         ReplyPart,
         Duplex,
         DuplexPart,
+        RescueNotice,
     }
 
     public static byte[] Plain(Kind kind, ulong caller, ulong answerer, ReadOnlySpan<byte> payload)

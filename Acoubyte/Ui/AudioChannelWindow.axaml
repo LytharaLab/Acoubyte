@@ -1,0 +1,25 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="Acoubyte.Ui.AudioChannelWindow" Title="音频通道" Icon="/Assets/acoubyte.ico"
+        Width="470" SizeToContent="Height" CanResize="False" WindowStartupLocation="CenterOwner">
+    <StackPanel Margin="20" Spacing="10">
+        <ComboBox x:Name="Backend" HorizontalAlignment="Stretch" SelectionChanged="BackendChanged"
+                  AutomationProperties.Name="音频通道类型">
+            <ComboBoxItem Content="本机音频设备 · WASAPI" />
+            <ComboBoxItem Content="虚拟音频通道 · WebSocket 音线桥" />
+        </ComboBox>
+        <StackPanel x:Name="BridgeFields" Spacing="6">
+            <TextBlock Text="PCM WebSocket 地址" Classes="muted" />
+            <TextBox x:Name="Endpoint" PlaceholderText="ws://127.0.0.1:8761/pcm" MaxLength="2048"
+                     AutomationProperties.Name="PCM WebSocket 地址" />
+            <TextBlock Text="从音线桥控制台复制同一条线路的两个端点地址，分别填入两个终端。" Classes="muted" TextWrapping="Wrap" />
+        </StackPanel>
+        <TextBlock x:Name="SwitchNotice" Text="应用不同的通道或地址会结束当前会话，然后打开新通道。"
+                   Foreground="#FFD08D" TextWrapping="Wrap" />
+        <TextBlock x:Name="Feedback" IsVisible="False" Foreground="#FFAAA7" TextWrapping="Wrap" />
+        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+            <Button Content="取消" IsCancel="True" Click="CancelClicked" />
+            <Button Content="应用" Classes="primary" IsDefault="True" Click="ApplyClicked" />
+        </StackPanel>
+    </StackPanel>
+</Window>

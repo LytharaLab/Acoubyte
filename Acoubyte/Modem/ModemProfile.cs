@@ -6,6 +6,8 @@ public sealed record ModemProfile(byte Id, string Name, int SymbolsPerSecond, in
     public const int SampleRate = 12000;
     public const int MaxFrameBytes = 1200;
     internal const byte LegacyCeiling = 4;
+    internal const byte Fastest = 6;
+    internal const byte Rescue = 7;
 
     public static IReadOnlyList<ModemProfile> All { get; } = Array.AsReadOnly<ModemProfile>(
     [
@@ -16,6 +18,7 @@ public sealed record ModemProfile(byte Id, string Name, int SymbolsPerSecond, in
         new(4, "64-QAM", 2400, 6, true, 1120, 0.009),
         new(5, "64-QAM · 3000", 3000, 6, true, 1120, 0.007),
         new(6, "256-QAM · 3000", 3000, 8, true, 1120, 0.002),
+        new(Rescue, "2-FSK 兜底", SampleRate / RescueFraming.SamplesPerSymbol, 1, false, 48, 0.75),
     ]);
 
     public int SamplesPerSymbol => SampleRate / SymbolsPerSecond;
@@ -30,5 +33,5 @@ public sealed record ModemProfile(byte Id, string Name, int SymbolsPerSecond, in
     } : 1800;
 
     public double CodedBitsPerSecond => SymbolsPerSecond * BitsPerSymbol * (Punctured ? 0.75 : 0.5)
-        * (Id == 0 ? 1 : 32.0 / 35);
+        * (Id is 0 or Rescue ? 1 : 32.0 / 35);
 }

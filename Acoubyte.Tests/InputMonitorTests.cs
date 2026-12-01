@@ -7,6 +7,26 @@ namespace Acoubyte.Tests;
 public sealed class InputMonitorTests
 {
     [Fact]
+    public async Task RenderReportsModemSamplesWhileTheDeviceRequestsPcm()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var provider = new WasapiDuplex.RenderProvider(new PcmFormat(new WaveFormat(48000, 16, 1)));
+        var written = new List<int>();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        Task playback = provider.PlayAsync(new float[251], timeout.Token, written.Add);
+        var output = new byte[960];
+
+        provider.Read(output, 0, output.Length);
+        Assert.Equal(new[] { 120 }, written);
+        Assert.False(playback.IsCompleted);
+        provider.Read(output, 0, output.Length);
+        provider.Read(output, 0, output.Length);
+        await playback;
+        Assert.Equal(new[] { 120, 240, 251 }, written);
+    }
+
+    [Fact]
     public void CaptureMonitoringPlaysSamplesAndFillsUnderrunsWithPcmSilence()
     {
         if (!OperatingSystem.IsWindows())

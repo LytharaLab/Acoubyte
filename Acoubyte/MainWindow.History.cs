@@ -412,7 +412,7 @@ public sealed partial class MainWindow
         EmptyChat.IsVisible = conversation.Count == 0;
         EmptyText.Text = loadingMessages ? "正在加载消息…" : live ? "通道已接通，可以发送消息" : selected
             ? "这条会话没有本机消息" : "选择历史会话或建立音频连接";
-        UpdateSendProgress(live, available);
+        UpdateSendProgress(state, live, available);
         if (selectedConversation is { } record)
         {
             string fingerprint = record.Peer.Fingerprint;
@@ -427,10 +427,10 @@ public sealed partial class MainWindow
         }
     }
 
-    private void UpdateSendProgress(bool live, bool available)
+    private void UpdateSendProgress(LinkStatus snapshot, bool live, bool available)
     {
-        SendProgressPanel.IsVisible = live && state.SendProgress is not null;
-        if (!live || state.SendProgress is not { } progress)
+        SendProgressPanel.IsVisible = live && snapshot.SendProgress is not null;
+        if (!live || snapshot.SendProgress is not { } progress)
             return;
         string label = progress.State switch
         {
@@ -439,14 +439,54 @@ public sealed partial class MainWindow
             MessageSendState.Delivered => "已送达",
             _ => "本次发送",
         };
-        int percent = progress.State == MessageSendState.Delivered ? 100 : progress.TotalBytes == 0
-            ? 0 : Math.Clamp((int)(100d * progress.ConfirmedBytes / progress.TotalBytes), 0, 99);
+        SendDetails details = snapshot.SendDetails ?? default;
+        SendTransmission? current = details.Timing?.Transmission;
+        double played = current?.PlayedBytes ?? 0;
+        double sent = Math.Min(progress.TotalBytes, progress.ConfirmedBytes + played);
+        double percent = progress.State == MessageSendState.Delivered ? 100 : progress.TotalBytes == 0
+            ? 0 : Math.Min(99.9, 100d * sent / progress.TotalBytes);
         SendProgressBar.Value = percent;
-        SendProgressText.Text = $"{label} · {percent}% · {progress.ConfirmedBytes:N0} / {progress.TotalBytes:N0} B";
-        QueueLabel.Text = state.Queued > 1 ? $"另有 {state.Queued - 1} 条排队" : "";
+        string content = details.FileName ?? "文本";
+        SendProgressText.Text = $"{label} · {percent:0.0}% · {content}";
+        ToolTip.SetTip(SendProgressText, details.FileName);
+        SendBytes.Text = $"已发出约 {Math.Floor(sent):N0} / {progress.TotalBytes:N0} B · 对端已确认 {progress.ConfirmedBytes:N0} B";
+        QueueLabel.Text = snapshot.Queued > 1 ? $"另有 {snapshot.Queued - 1} 条排队" : "";
         bool sending = progress.State is MessageSendState.Sending or MessageSendState.Cancelling;
+        SendChunk.Text = DescribeChunk(progress, details, current, (int)Math.Floor(played), sending);
+        long now = link?.ElapsedMilliseconds ?? 0;
+        SendRemaining.Text = progress.State != MessageSendState.Sending ? ""
+            : details.Timing?.EstimateMilliseconds(now) is { } remaining ? $"预计剩余 {FormatDuration(remaining)}"
+            : current?.Playback.FinishedAt is >= 0 and var finished ? $"已等待确认 {FormatDuration(now - finished)}" : "";
         CancelSendButton.IsVisible = sending;
         CancelSendButton.IsEnabled = available && progress.CanCancel;
+    }
+
+    private static string DescribeChunk(MessageSendProgress progress, SendDetails details, SendTransmission? current, int played, bool sending)
+    {
+        if (!sending)
+            return $"已确认 {details.ConfirmedChunks:N0} 块";
+        if (details.Chunk is not { } chunk || current is null)
+            return progress.State == MessageSendState.Cancelling ? "等待发送终止指令"
+                : $"等待发送第 {details.ConfirmedChunks + 1:N0} 块 · 已确认 {details.ConfirmedChunks:N0} 块";
+
+        bool awaiting = current.Playback.FinishedAt >= 0;
+        if (chunk.Termination)
+            return awaiting ? "等待对端确认终止" : "正在发送终止指令";
+        string stage = awaiting ? "等待对端确认" : current.Retrying ? "正在重传" : "正在传输";
+        string bytes = chunk.DataBytes == 0 ? "文件信息" : $"{played:N0} / {chunk.DataBytes:N0} B";
+        return $"{stage} · 第 {chunk.Number:N0} 块 · {bytes} · 已确认 {details.ConfirmedChunks:N0} 块";
+    }
+
+    private static string FormatDuration(double milliseconds)
+    {
+        long seconds = Math.Max(1, (long)Math.Ceiling(milliseconds / 1000));
+        return seconds switch
+        {
+            < 60 => $"{seconds} 秒",
+            < 3600 => $"{seconds / 60} 分 {seconds % 60:00} 秒",
+            < 86400 => $"{seconds / 3600} 小时 {seconds / 60 % 60:00} 分",
+            _ => $"{seconds / 86400} 天 {seconds / 3600 % 24:00} 小时",
+        };
     }
 
     private sealed record AccountChoice(string? Fingerprint, int Count, bool Verified)

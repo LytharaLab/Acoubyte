@@ -11,6 +11,7 @@ public sealed class ModemTests
     [InlineData(2)]
     [InlineData(3)]
     [InlineData(4)]
+    [InlineData(ModemProfile.Rescue)]
     public void CleanPcmRoundTripsWithLessThanFivePercentImpairment(byte profile)
     {
         var payload = new byte[ModemProfile.All[profile].PayloadBytes];
@@ -20,6 +21,36 @@ public sealed class ModemTests
         Assert.Equal(payload, frame.Packet);
         Assert.Equal(profile, frame.Profile);
         Assert.InRange(frame.Impairment, 0, 0.05);
+    }
+
+    [Theory]
+    [InlineData(-0.00042)]
+    [InlineData(0.00042)]
+    public void RescueDecodesWhereEightFskLosesSynchronization(double drift)
+    {
+        var payload = new byte[140];
+        new Random(372).NextBytes(payload);
+        static float[] Impair(float[] wave, double clockDrift) => VoiceChannel.Telephone(
+            VoiceChannel.LowPass(wave, 1770), noise: 0.11, drift: clockDrift);
+
+        Assert.DoesNotContain(Decode(Impair(AcousticModem.Encode(payload, 0), drift)), frame => frame.Packet is not null);
+        AcousticReceiver.Frame result = Assert.Single(Decode(Impair(AcousticModem.Encode(payload, ModemProfile.Rescue), drift)),
+            frame => frame.Packet is not null);
+        Assert.Equal(ModemProfile.Rescue, result.Profile);
+        Assert.Equal(payload, result.Packet);
+    }
+
+    [Theory]
+    [InlineData(-0.00069)]
+    [InlineData(0.00069)]
+    public void RescueReceivesTheLastByteOfALongFrameWithClockDrift(double drift)
+    {
+        var payload = new byte[ModemProfile.MaxFrameBytes];
+        new Random(291).NextBytes(payload);
+        float[] wave = AcousticModem.Encode(payload, ModemProfile.Rescue);
+        float[] received = VoiceChannel.Telephone(wave, noise: 0.035, drift: drift);
+
+        Assert.Equal(payload, Assert.Single(Decode(received), frame => frame.Packet is not null).Packet);
     }
 
     [Fact]

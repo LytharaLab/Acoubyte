@@ -8,7 +8,7 @@ using NAudio.Wave;
 namespace Acoubyte.Audio;
 
 [SupportedOSPlatform("windows")]
-public sealed class WasapiDuplex : IAudioDuplex
+public sealed class WasapiDuplex : IMeteredAudioDuplex
 {
     internal const int PlaybackBuffer = 45;
     private const int SampleRate = ModemProfile.SampleRate;
@@ -89,7 +89,7 @@ public sealed class WasapiDuplex : IAudioDuplex
 
     public SpectrumMeter OutputMeter { get; } = new();
 
-    internal int CaptureRate => captureFormat.Format.SampleRate;
+    int IMeteredAudioDuplex.CaptureRate => captureFormat.Format.SampleRate;
 
     public sealed record Endpoint(string Id, string Name, bool Loopback, bool Default)
     {
@@ -106,19 +106,25 @@ public sealed class WasapiDuplex : IAudioDuplex
         return ([..microphones, ..speakers.Select(speaker => speaker with { Loopback = true, Default = false })], speakers);
     }
 
-    public async Task PlayAsync(ReadOnlyMemory<float> waveform, CancellationToken cancellationToken)
+    public Task PlayAsync(ReadOnlyMemory<float> waveform, CancellationToken cancellationToken) =>
+        PlayAsync(waveform, null, cancellationToken);
+
+    Task IProgressAudioDuplex.PlayAsync(ReadOnlyMemory<float> waveform, Action<int> samplesWritten, CancellationToken cancellationToken) =>
+        PlayAsync(waveform, samplesWritten, cancellationToken);
+
+    private async Task PlayAsync(ReadOnlyMemory<float> waveform, Action<int>? samplesWritten, CancellationToken cancellationToken)
     {
         if (Volatile.Read(ref disposed) != 0 || Volatile.Read(ref failed) != 0)
             throw new IOException("所选输出设备已不可用。");
         cancellationToken.ThrowIfCancellationRequested();
-        Task playing = provider.PlayAsync(waveform, cancellationToken);
+        Task playing = provider.PlayAsync(waveform, cancellationToken, samplesWritten);
         if (!playing.IsFaulted)
             Volatile.Read(ref outputMonitor)?.Enqueue(waveform, cancellationToken);
         await playing.ConfigureAwait(false);
         await Task.Delay(PlaybackBuffer + 18, cancellationToken).ConfigureAwait(false);
     }
 
-    internal void SetMonitor(WasapiMonitor? monitor, bool input)
+    void IMeteredAudioDuplex.SetMonitor(WasapiMonitor? monitor, bool input)
     {
         if (input)
             Volatile.Write(ref inputMonitor, monitor);
@@ -228,12 +234,13 @@ public sealed class WasapiDuplex : IAudioDuplex
         private float[]? playback;
         private ReadOnlyMemory<float> original;
         private TaskCompletionSource? completion;
+        private Action<int>? samplesWritten;
         private Exception? unavailable;
         private int position;
 
         public WaveFormat WaveFormat => format.Format;
 
-        public async Task PlayAsync(ReadOnlyMemory<float> wave, CancellationToken cancellationToken)
+        public async Task PlayAsync(ReadOnlyMemory<float> wave, CancellationToken cancellationToken, Action<int>? progress = null)
         {
             float[] converted = BandlimitedResampler.Convert(wave.Span, SampleRate, WaveFormat.SampleRate);
             var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -246,6 +253,7 @@ public sealed class WasapiDuplex : IAudioDuplex
                 playback = converted;
                 original = wave;
                 completion = sent;
+                samplesWritten = progress;
                 position = 0;
             }
 
@@ -278,7 +286,10 @@ public sealed class WasapiDuplex : IAudioDuplex
                     int first = (int)((long)position * SampleRate / WaveFormat.SampleRate);
                     position += written;
                     int last = Math.Min(original.Length, (int)((long)position * SampleRate / WaveFormat.SampleRate));
+                    if (position == playback.Length)
+                        last = original.Length;
                     meter?.Push(original.Span[first..last]);
+                    samplesWritten?.Invoke(last);
                     if (position == playback.Length)
                     {
                         completion!.TrySetResult();
@@ -313,6 +324,7 @@ public sealed class WasapiDuplex : IAudioDuplex
             completion = null;
             playback = null;
             original = default;
+            samplesWritten = null;
         }
     }
 }

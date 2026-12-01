@@ -107,6 +107,51 @@ public sealed partial class MainWindow
             await CloseAudioAsync();
     });
 
+    private async void AudioChannelClicked(object? sender, RoutedEventArgs args) => await OperateAsync(async () =>
+    {
+        var dialog = new AudioChannelWindow(settings.UseAudioBridge, settings.AudioBridgeEndpoint, state.Busy);
+        if (await dialog.ShowDialog<AudioChannelWindow.Selection?>(this) is not { } choice || closing)
+            return;
+
+        var next = settings with { UseAudioBridge = choice.UseBridge, AudioBridgeEndpoint = choice.Endpoint ?? settings.AudioBridgeEndpoint };
+        Uri? destination = choice.UseBridge ? WebSocketDuplex.ParseEndpoint(choice.Endpoint) : null;
+        bool changed = settings.UseAudioBridge != choice.UseBridge || (destination is not null
+            && (!Uri.TryCreate(settings.AudioBridgeEndpoint ?? PcmWebSocket.DefaultEndpoint, UriKind.Absolute, out Uri? previous)
+                || destination != previous));
+        if (!changed)
+        {
+            settings = next;
+            return;
+        }
+
+        bool reopen = audio is not null;
+        bool resumeListening = listening;
+        if (!reopen)
+        {
+            settings = next;
+            return;
+        }
+
+        WebSocketDuplex? ready = destination is null ? null : await WebSocketDuplex.ConnectAsync(destination, lifetime.Token);
+        try
+        {
+            await CloseAudioAsync();
+            settings = next;
+            await OpenAudioAsync(ready);
+            if (resumeListening)
+            {
+                await link!.SetListeningAsync(true, InboundPassword.Text ?? "", ModeCeiling, FullDuplexRequested());
+                listening = true;
+                ApplyState(link.Status);
+            }
+        }
+        finally
+        {
+            if (ready is not null && audio != ready)
+                await ready.DisposeAsync();
+        }
+    });
+
     private string? ExpectedFingerprint()
     {
         if (selectedConversation is { } previous)
@@ -143,11 +188,11 @@ public sealed partial class MainWindow
             if (target is null)
                 throw new InvalidOperationException("请选择可用的监听扬声器。");
 
-            if (playOutput && target.Id != (OutputDevice.SelectedItem as WasapiDuplex.Endpoint)?.Id)
+            if (playOutput && (device is WebSocketDuplex || target.Id != (OutputDevice.SelectedItem as WasapiDuplex.Endpoint)?.Id))
                 outputMonitor = await OpenMonitorAsync(device, target, input: false);
             if (playInput && audio == device)
             {
-                if (InputDevice.SelectedItem is WasapiDuplex.Endpoint { Loopback: true } source && source.Id == target.Id)
+                if (device is WasapiDuplex && InputDevice.SelectedItem is WasapiDuplex.Endpoint { Loopback: true } source && source.Id == target.Id)
                     throw new InvalidOperationException("输入回采与监听扬声器是同一个设备，请选择其他监听扬声器。");
                 inputMonitor = await OpenMonitorAsync(device, target, input: true);
             }
@@ -158,7 +203,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task<WasapiMonitor?> OpenMonitorAsync(WasapiDuplex device, WasapiDuplex.Endpoint target, bool input)
+    private async Task<WasapiMonitor?> OpenMonitorAsync(IMeteredAudioDuplex device, WasapiDuplex.Endpoint target, bool input)
     {
         var next = await Task.Run(() => new WasapiMonitor(target, input ? device.CaptureRate : null, (monitor, exception) =>
             Dispatcher.UIThread.Post(() => MonitorFault(monitor, exception))));
@@ -175,7 +220,7 @@ public sealed partial class MainWindow
         return next;
     }
 
-    private async Task CloseMonitorAsync(WasapiDuplex? owner)
+    private async Task CloseMonitorAsync(IMeteredAudioDuplex? owner)
     {
         try
         {
@@ -187,7 +232,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task CloseMonitorAsync(WasapiDuplex? owner, bool input)
+    private async Task CloseMonitorAsync(IMeteredAudioDuplex? owner, bool input)
     {
         owner?.SetMonitor(null, input);
         var old = input ? inputMonitor : outputMonitor;
@@ -218,6 +263,11 @@ public sealed partial class MainWindow
     private void UpdateSettingsUi(bool available, bool canChange)
     {
         bool windows = OperatingSystem.IsWindows();
+        AudioChannelButton.IsEnabled = available;
+        AudioChannelButton.Content = settings.UseAudioBridge ? "WebSocket 音线桥 · 更改" : "本机音频设备 · 更改";
+        PhysicalDevices.IsVisible = !settings.UseAudioBridge;
+        BridgeAddress.IsVisible = settings.UseAudioBridge;
+        BridgeAddress.Text = settings.AudioBridgeEndpoint ?? PcmWebSocket.DefaultEndpoint;
         ProfileButton.Content = $"配置 · {activeProfile.Name}";
         ProfileButton.IsEnabled = windows && canChange;
         LocalAccountButton.IsEnabled = windows && available;

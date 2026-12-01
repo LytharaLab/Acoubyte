@@ -19,7 +19,8 @@ public sealed class ProfileStoreTests
             Assert.False(defaults.MonitorOutput);
             Assert.True(defaults.FullDuplex);
             var settings = new ProfileStore.Settings("capture", true, "render", true, true, "monitor",
-                "Acoubyte-test-inbound", "Acoubyte-test-outbound", new string('A', 64), MonitorInput: true, FullDuplex: false);
+                "Acoubyte-test-inbound", "Acoubyte-test-outbound", new string('A', 64), MonitorInput: true, FullDuplex: false,
+                UseAudioBridge: true, AudioBridgeEndpoint: "ws://127.0.0.1:8762/pcm");
             var saved = first.Save(null, "线路 B", settings);
             Assert.Throws<ArgumentException>(() => first.Save(null, "线路 b", settings));
 
@@ -57,6 +58,8 @@ public sealed class ProfileStoreTests
             var settings = new ProfileStore(folder.FullName).Load(Guid.Empty);
             Assert.True(settings.FullDuplex);
             Assert.True(settings.MonitorInput);
+            Assert.False(settings.UseAudioBridge);
+            Assert.Null(settings.AudioBridgeEndpoint);
         }
         finally
         {

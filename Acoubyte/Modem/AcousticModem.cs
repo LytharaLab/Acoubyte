@@ -36,7 +36,12 @@ public static class AcousticModem
         var audio = new float[WaveLength(packet.Length, format)];
         V34Signals.Wave(format.SignalKind).CopyTo(audio);
         int offset = format.PrefixLength + Lead;
-        if (format.FixedTone)
+        if (format.IsRescue)
+        {
+            RescueFraming.WriteLead(audio.AsSpan(offset));
+            offset += RescueFraming.WarmupLength + RescueFraming.SyncLength;
+        }
+        else if (format.FixedTone)
         {
             int warmup = ToneWarmup(format);
             ToneFraming.WriteLead(audio.AsSpan(offset), warmup);
@@ -62,18 +67,22 @@ public static class AcousticModem
         BinaryPrimitives.WriteUInt16LittleEndian(header[1..], format.SizeField(packet.Length));
         BinaryPrimitives.WriteUInt16LittleEndian(header[3..], Checksums.Crc16(header[..3]));
         byte[] headerBits = TrellisCode.Encode(header, false);
-        if (format.FixedTone)
+        if (format.IsRescue)
+            RescueFraming.WriteBits(audio.AsSpan(offset), headerBits);
+        else if (format.FixedTone)
             ToneFraming.WriteBits(audio.AsSpan(offset), headerBits, header: true);
         else
             FrequencyShift.WriteBits(audio.AsSpan(offset), headerBits);
-        offset += HeaderSamples(format.FixedTone);
+        offset += format.IsRescue ? RescueFraming.HeaderSamples : HeaderSamples(format.FixedTone);
 
         var body = new byte[packet.Length + 4];
         packet.CopyTo(body);
         BinaryPrimitives.WriteUInt32LittleEndian(body.AsSpan(packet.Length), Checksums.Crc32(packet));
         Whiten(body);
         byte[] bits = TrellisCode.Encode(body, profile.Punctured);
-        if (format.Differential)
+        if (format.IsRescue)
+            RescueFraming.WriteBits(audio.AsSpan(offset), bits);
+        else if (format.Differential)
             DifferentialInfo.Write(audio.AsSpan(offset), bits, format.IsAnswerer);
         else if (format.Profile == 0 && format.FixedTone)
             ToneFraming.WriteBits(audio.AsSpan(offset), bits, header: false);
@@ -87,16 +96,31 @@ public static class AcousticModem
 
     public static int WaveLength(int length, byte profileId) => WaveLength(length, DefaultFormat(profileId));
 
-    private static FrameFormat DefaultFormat(byte profileId) => profileId <= ModemProfile.LegacyCeiling
+    private static FrameFormat DefaultFormat(byte profileId) => profileId == ModemProfile.Rescue ? FrameFormat.Rescue : profileId <= ModemProfile.LegacyCeiling
         ? new FrameFormat(profileId) : new FrameFormat(profileId, FrameFormat.Signal.Data);
 
-    internal static int WaveLength(int length, FrameFormat format) => format.PrefixLength
-        + (format.FixedTone ? Lead + ToneWarmup(format) : BeforeSync(false))
-        + SyncLength(format.FixedTone) + HeaderSamples(format.FixedTone) + BodyLength(length, format) + Tail;
+    internal static int WaveLength(int length, FrameFormat format)
+    {
+        int body = BodyLength(length, format);
+        if (format.IsRescue)
+        {
+            // Leave enough silence to capture both an expanded and a shortened frame at the nominal clock.
+            return BodyStart(format) + body + Tail + 2 * RescueFraming.ClockMargin(body);
+        }
+
+        return BodyStart(format) + body + Tail;
+    }
+
+    internal static int BodyStart(FrameFormat format) => format.IsRescue
+        ? Lead + RescueFraming.WarmupLength + RescueFraming.SyncLength + RescueFraming.HeaderSamples
+        : format.PrefixLength + (format.FixedTone ? Lead + ToneWarmup(format) : BeforeSync(false))
+            + SyncLength(format.FixedTone) + HeaderSamples(format.FixedTone);
 
     internal static int BodyLength(int length, FrameFormat format)
     {
         int bits = TrellisCode.CodedLength(length + 4, format.Mode.Punctured);
+        if (format.IsRescue)
+            return bits * RescueFraming.SamplesPerSymbol;
         if (format.Differential)
             return DifferentialInfo.WaveLength(bits);
         if (format.FixedTone && format.Profile == 0)
@@ -106,14 +130,19 @@ public static class AcousticModem
     }
 
     internal static byte[]? Decode(ReadOnlySpan<float> samples, int start, int length,
-        FrameFormat format, ToneFraming.Levels levels, double timing, out double impairment, out int corrected)
+        FrameFormat format, ToneFraming.Levels levels, RescueFraming.Levels rescueLevels, double timing,
+        out double impairment, out int corrected)
     {
         bool punctured = format.Mode.Punctured;
         int codedBits = TrellisCode.CodedLength(length + 4, punctured);
         Complex[]? symbols = null;
         impairment = 0;
         float[] soft;
-        if (format.Differential)
+        if (format.IsRescue)
+        {
+            soft = RescueFraming.ReadBits(samples, start, codedBits, rescueLevels, ref timing, out impairment);
+        }
+        else if (format.Differential)
         {
             soft = DifferentialInfo.Read(samples, start, codedBits, format.IsAnswerer, timing, out impairment);
         }

@@ -110,6 +110,14 @@ internal static class FrequencyShift
         return i * i + q * q;
     }
 
+    public static float DoubleWindowPower(ReadOnlySpan<float> samples, int tone)
+    {
+        var second = samples[SamplesPerSymbol..];
+        float i = Dot(samples, Cos[tone]) + Dot(second, Cos[tone]);
+        float q = Dot(samples, Sin[tone]) + Dot(second, Sin[tone]);
+        return i * i + q * q;
+    }
+
     private static float Dot(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
     {
         int width = Vector<float>.Count;

@@ -11,7 +11,7 @@ internal sealed class Quadrature
     private const int Taps = EqualizerRadius * 2 + 1;
     private static readonly Complex[] LegacyTraining = MakeLegacyTraining();
     private static readonly Complex[] Pilots = [LegacyTraining[0], LegacyTraining[8], LegacyTraining[17]];
-    private static readonly (Quadrature Primary, Quadrature? Alternate)[] Modems = ModemProfile.All.Skip(1)
+    private static readonly (Quadrature Primary, Quadrature? Alternate)[] Modems = ModemProfile.All.Skip(1).Take(ModemProfile.Fastest)
         .Select(p => (new Quadrature(p, false), p.HasAlternateCarrier ? new Quadrature(p, true) : null)).ToArray();
 
     private readonly int samplesPerSymbol;

@@ -7,7 +7,7 @@
         <ImplicitUsings>enable</ImplicitUsings>
         <NoWarn>$(NoWarn);SA0001</NoWarn>
 
-        <Version>0.1.0</Version>
+        <Version>0.3.0</Version>
         <Authors>LytharaLab</Authors>
         <Company>LytharaLab</Company>
         <Description>Windows 双向音频通信终端：通过窄带音频在两端之间加密传输文本和文件。</Description>

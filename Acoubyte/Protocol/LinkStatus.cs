@@ -20,6 +20,8 @@ public sealed record LinkStatus(LinkStatus.Phase State, string Detail, byte Tran
 
     public bool Busy => State is not (Phase.Idle or Phase.Listening);
 
+    internal double? InterferencePercent => Impairment is { } value ? Math.Clamp(200 * value, 0, 100) : null;
+
     public int TransmitCarrierHz { get; init; }
 
     public int ReceiveCarrierHz { get; init; }
@@ -27,6 +29,10 @@ public sealed record LinkStatus(LinkStatus.Phase State, string Detail, byte Tran
     public Guid? ConversationId { get; init; }
 
     public MessageSendProgress? SendProgress { get; init; }
+
+    internal SendDetails? SendDetails { get; init; }
+
+    internal LinkActivity? Activity { get; init; }
 
     public bool SupportsFileTransfer { get; init; }
 
